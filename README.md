@@ -25,7 +25,7 @@ pytest 會建置 Docker 映像。Windows 原生 Python 缺少部分測試使用�
 
 容器預設以 UID/GID `1000:1000` 執行。帳本目錄和檔案必須可由該身分寫入，才能儲存變更；token 檔也必須可讀。Linux bind mount 保留主機端擁有者。檢查帳本與 token 檔的權限，必要時調整擁有者或權限。調整前先確認對主機檔案的影響。Unraid 的 UID/GID 設定見 [Unraid 部署步驟](docs/agent-api.md#部署到-unraid)和 [Compose 範例](compose.example.yaml)。
 
-以下 POSIX shell 範例建置本機映像，並測試 agent API。先將 `LEDGER_DIR` 設為既有帳本目錄的絕對路徑，將 `TOKEN_FILE` 設為帳本目錄外的非空 token 檔絕對路徑。確認容器的 UID 1000 可讀取 token 檔。將 `main.beancount` 和 `your-slug` 換成帳本檔名及其 Fava URL slug。
+以下 POSIX shell 範例需要 curl 8.3 以上。範例建置本機映像，並測試 agent API。Linux 範例假設主機執行 curl 的帳號 UID 為 1000，與容器預設 UID 相同。token 檔應由該帳號擁有，權限設為 400 或 600，避免其他帳號讀取。使用 `id -u` 和 `ls -l` 核對。其他身分設定及 token 建立方式見 [建立 token 檔](docs/agent-api.md#1-建立-token-檔)。先將 `LEDGER_DIR` 設為既有帳本目錄的絕對路徑，將 `TOKEN_FILE` 設為帳本目錄外的非空 token 檔絕對路徑。確認主機 curl 與容器的 UID 1000 都可讀取 token 檔。將 `main.beancount` 和 `your-slug` 換成帳本檔名及其 Fava URL slug。
 
 ```sh
 LEDGER_DIR=/absolute/path/to/ledger
@@ -40,7 +40,8 @@ docker run --rm -d --name beancount-fava \
   -e AGENT_API_TOKEN_FILE=/run/secrets/agent-token \
   beancount-fava:local
 curl -fsS --retry 30 --retry-connrefused --retry-all-errors --retry-delay 1 \
-  --max-time 5 --retry-max-time 40 -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
+  --max-time 5 --retry-max-time 40 --variable "token@$TOKEN_FILE" \
+  --expand-header "Authorization: Bearer {{token:trim}}" \
   http://127.0.0.1:5000/your-slug/api/errors
 docker stop beancount-fava
 ```
