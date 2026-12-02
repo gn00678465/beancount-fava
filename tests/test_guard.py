@@ -13,7 +13,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from werkzeug.test import Client
 
-from beancount_agent_api.guard import ConfigError, guard, load_credentials
+from beancount_agent_api.guard import ConfigError, guard, is_read_only_query, load_credentials
 
 AUD = "test-aud"
 TOKEN = "agent-secret"
@@ -137,6 +137,85 @@ def test_policy_table(
     elif credential is not None:
         headers = {"Authorization": f"Bearer {credential}"}
     assert client.open(path, method=method, headers=headers).status_code == status
+
+
+QUERY_RULE_CASES = [
+    ("SELECT account, sum(position) GROUP BY account", True),
+    ("select account", True),
+    ("BALANCES", True),
+    ("balances", True),
+    ("JOURNAL 'Assets:TW:Cash'", True),
+    ("PRINT", True),
+    ("SELECT*", True),
+    ("SELECT(1)", True),
+    ("SELECT 1;", True),
+    ("SELECT 1; SELECT 2", True),
+    ("　 select\naccount", True),
+    ("\r\nSELECT 1", True),
+    ("\x1c\u0085  SELECT 1", True),
+    ("", False),
+    (" \t\r\n　", False),
+    (".help", False),
+    ("\n.help", False),
+    (" \t.help", False),
+    ("\r.help", False),
+    ("\x00.help", False),
+    ("\x00SELECT 1", False),
+    ("\u0085.help", False),
+    (" .help", False),
+    (" .help", False),
+    ("　.help", False),
+    ("\x1c.help", False),
+    (".set format csv", False),
+    ("SET format csv", False),
+    ("RUN", False),
+    ("help", False),
+    ("?", False),
+    ("!ls", False),
+    ("CREATE TABLE t (x int)", False),
+    ("INSERT INTO t VALUES (1)", False),
+    ("/* x */ .help", False),
+    ("/* x */ SELECT 1", False),
+    ("-- x\n.help", False),
+    (".help SELECT", False),
+    ("SELECT_x", False),
+    ("SELECT1", False),
+    ("SELECT.x", False),
+    ("SELECTé", False),
+    ("ſelect 1", False),
+    ("PRINTx", False),
+    ("JOURNALK", False),
+]
+
+
+@pytest.mark.parametrize(("query", "expected"), QUERY_RULE_CASES)
+def test_read_only_query_rule(query: str, expected: bool) -> None:
+    assert is_read_only_query(query) is expected
+
+
+QUERY_GUARD_CASES = [
+    ("agent", "/agent/api/query", "query_string=.help", 403),
+    ("agent", "/agent/api/query", "query_string=%E3%80%80.help", 403),
+    ("agent", "/agent/api/query", "query_string=CREATE+TABLE+t+(x+int)", 403),
+    ("agent", "/agent/api/query", "query_string=", 403),
+    ("agent", "/agent/api/query", "query_string=SELECT+1", 200),
+    ("agent", "/agent/api/query", "query_string=SELECT+1&query_string=.help", 403),
+    ("agent", "/agent/api/query", "query_string=.help&query_string=SELECT+1", 403),
+    ("agent", "/agent/api/query", "", 200),
+    ("agent", "/agent/api/ledger_data", "query_string=.help", 200),
+    ("browser", "/agent/api/query", "query_string=.help", 200),
+]
+
+
+@pytest.mark.parametrize(("credential", "path", "query", "status"), QUERY_GUARD_CASES)
+def test_agent_query_must_be_read_only(
+    client: Client, team_domain: str, credential: str, path: str, query: str, status: int
+) -> None:
+    headers = AGENT if credential == "agent" else {"Cf-Access-Jwt-Assertion": _sign(team_domain)}
+    response = client.get(path, query_string=query, headers=headers)
+    assert response.status_code == status
+    if status == 403:
+        assert response.get_data() == b"403 Forbidden"
 
 
 def test_unauthenticated_response_names_the_scheme(client: Client) -> None:
