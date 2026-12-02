@@ -44,12 +44,15 @@ flowchart TD
 | 身分 | method | 路徑 | 結果 |
 |---|---|---|---|
 | 瀏覽器 | 全部 | 全部 | 交給 fava |
+| agent | `GET` | `/<bfile>/api/query`，`query_string` 不是唯讀查詢 | `403 Forbidden` |
 | agent | `GET` | `/<bfile>/api/<endpoint>` | 交給 fava |
 | agent | `POST` | `/<bfile>/extension/AgentApi/<endpoint>` | 交給 extension |
 | agent | 全部 | `/<bfile>/extension/AgentApi/mcp` | 交給 extension |
 | agent | 其他 | 其他 | `403 Forbidden` |
 
 `<endpoint>` 是一段路徑，不含 `/`。401 的 header 有 `WWW-Authenticate: Bearer realm="fava"`。401 與 403 的 body 是純文字的狀態列。
+
+唯讀查詢是去掉前後空白後以 `SELECT`、`BALANCES`、`JOURNAL` 或 `PRINT` 開頭的字串。關鍵字不分大小寫，後面不能緊接字母、數字、`_` 或 `.`。同一個請求帶多個 `query_string` 時，每個都要符合，否則 guard 回 403，請求不會交給 fava。沒有 `query_string` 時照常交給 fava，由 fava 回錯誤。瀏覽器的請求不做這項檢查。
 
 ## fava 的 GET 端點
 
@@ -60,7 +63,7 @@ fava 1.30.16 的 GET 端點都開放給 agent：`account_report`、`balance_shee
 | 用途 | 請求 | 回應中要讀的欄位 |
 |---|---|---|
 | 讀帳戶 | `GET /<bfile>/api/ledger_data` | `data.accounts` 是帳戶全名。`data.account_details["<帳戶>"].meta["name-zh"]` 是中文別名。 |
-| 查交易 | `GET /<bfile>/api/query?query_string=<BQL>` | `data.rows` 與 `data.types`。 |
+| 查交易 | `GET /<bfile>/api/query?query_string=<BQL>` | `data.rows` 與 `data.types`。`PRINT` 的結果是 `data.contents` 文字。只接受 `SELECT`、`BALANCES`、`JOURNAL`、`PRINT`，其他敘述回 403。 |
 | 查帳本錯誤 | `GET /<bfile>/api/errors` | `data` 是錯誤清單。 |
 
 fava 的 PUT 與 DELETE 端點對 agent 回 403：`PUT` 的 `add_document`、`add_entries`、`attach_document`、`format_source`、`move`、`source`、`source_slice`、`upload_import_file`，以及 `DELETE` 的 `document`、`source_slice`。
@@ -505,7 +508,7 @@ flowchart TD
 | tool | 參數 | 結果 |
 |---|---|---|
 | `list_accounts` | 無 | 與 `GET /<bfile>/api/ledger_data` 的 body 相同。 |
-| `query` | `query_string`（BQL，必填） | 與 `GET /<bfile>/api/query` 的 body 相同，但沒有 fava 的篩選條件。 |
+| `query` | `query_string`（BQL，必填） | 與 `GET /<bfile>/api/query` 的 body 相同，但沒有 fava 的篩選條件。只接受 `SELECT`、`BALANCES`、`JOURNAL`、`PRINT`，規則與 guard 相同，對所有呼叫者生效。其他敘述的結果是 `isError: true`，`structuredContent` 是 `{"error": "Only SELECT, BALANCES, JOURNAL, and PRINT queries are allowed."}`。 |
 | `add_transaction` | 與 `POST transactions` 的欄位相同，包含 `payee`、`tags`、`meta`、`targets`。`inputSchema` 的 `required` 只有 `source` 與 `key`，`target` 加 `amount` 與 `targets` 擇一寫在說明中。 | 與 `POST transactions` 的 body 相同。 |
 | `add_trade` | 與 `POST trades` 的欄位相同。`inputSchema` 的 `required` 是 `source`、`holdings`、`commodity`、`units`、`price`、`key`，`total` 與 `fee` 擇一、`date` 與 `time` 擇一寫在說明中。 | 與 `POST trades` 的 body 相同。 |
 

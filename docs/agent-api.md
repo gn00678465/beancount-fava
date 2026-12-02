@@ -209,7 +209,7 @@ Claude Code 只在啟動時讀環境變數。設定環境變數之前就在執�
 | container 停止，log 有 `AGENT_API_TOKEN_FILE cannot be read` 或 `names an empty file` | token 檔讀不到或是空的。檢查步驟 1 的擁有者與步驟 3 的 Path。 |
 | container 停止，log 有 `is not set; Cloudflare Access needs both variables` | 只設定了一個 `CF_ACCESS_*` 變數。兩個都要設定。 |
 | agent 得到 401 | token 與 token 檔的內容不同，或 Claude Code 在設定環境變數之前就啟動。 |
-| agent 得到 403 | agent 送了 PUT 或 DELETE 到 `/api/`，或開了 fava 網頁路徑。這些路徑不開放給 agent。 |
+| agent 得到 403 | agent 送了 PUT 或 DELETE 到 `/api/`，或開了 fava 網頁路徑。這些路徑不開放給 agent。`GET /api/query` 回 403 時，`query_string` 不是以 `SELECT`、`BALANCES`、`JOURNAL` 或 `PRINT` 開頭的唯讀查詢。 |
 | 寫入端點或 MCP 端點回 404 | `main.beancount` 沒有步驟 4 的那一行。 |
 | 從 Cloudflare 網址登入後仍然 401 | `CF_ACCESS_AUD` 或 `CF_ACCESS_TEAM_DOMAIN` 不對，或 container 連不到 `<team>.cloudflareaccess.com`。 |
 | `claude mcp list` 顯示 `Pending approval` | 依步驟 6 的第 3 項核准 `beancount`。 |
