@@ -16,7 +16,7 @@ flowchart LR
     Agent["Agent<br>Claude Code"] -->|"區網 http://192.168.2.11:5656<br>Authorization: Bearer"| Guard
     subgraph Container["fava container（port 5000）"]
         Guard["guard<br>檢查憑證與路徑"] --> Fava["fava 網頁與 /api/"]
-        Guard --> Ext["AgentApi extension<br>transactions、trades、spending、approve、mcp"]
+        Guard --> Ext["AgentApi extension<br>transactions、trades、spending、approve、<br>update、delete、accounts、mcp"]
         Ext --> Fava
     end
     Fava --> Ledger[("ledger 檔<br>/ledger")]
@@ -25,10 +25,10 @@ flowchart LR
 | 身分 | 憑證 | 可以做的事 |
 |---|---|---|
 | 瀏覽器 | Cloudflare Access 的 JWT | fava 的全部功能，包含核准、修改、刪除交易 |
-| Agent | Bearer token | 讀 fava `/api/` 的 GET 端點。經由 `AgentApi` 讀花費、新增 `!` 交易、核准 `!` 交易 |
+| Agent | Bearer token | 讀 fava `/api/` 的 GET 端點。經由 `AgentApi` 讀花費與帳戶清單、新增 `!` 交易、更新或刪除 `!` 交易、核准 `!` 交易 |
 | 其他 | 沒有或無效 | 一律 401 |
 
-Agent 不能修改或刪除交易。這些請求回 403。
+Agent 不能用 fava 自己的端點修改或刪除交易（這些請求回 403），也不能經由任何端點修改或刪除 `*`（已核准）交易。
 
 `POST approve` 只給 tars 的 daemon 在使用者於網頁按下核准時呼叫。端點本身不分辨呼叫者：持有 agent token 的任何程式都能核准。聊天中的 agent 不核准，這個限制由 daemon 與 Skill 負責。
 

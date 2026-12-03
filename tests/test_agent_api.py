@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -2142,3 +2143,906 @@ def test_approve_rejections(spending_app: SpendingApp, body: object, field: str,
 def test_approve_accepts_fifty_items(spending_app: SpendingApp) -> None:
     status, body = approve(spending_app, {"items": [{"id": "x"}] * 50})
     assert (status, len(body["results"])) == (200, 50)
+
+
+UPDATE = "/spending/extension/AgentApi/update"
+DELETE = "/spending/extension/AgentApi/delete"
+ACCOUNTS = "/spending/extension/AgentApi/accounts"
+STATE = ".agent-api-write-unknown.json"
+GROCERIES_HEADER = '2026-10-05 ! "全聯" "採買與晚餐" ^ik-web-123'
+GROCERIES = {
+    "key": "web-123",
+    "date": "2026-10-05",
+    "source": "國泰卡",
+    "targets": [{"account": "雜貨", "amount": "280"}, {"account": "晚餐", "amount": "150"}],
+    "payee": "全聯",
+    "narration": "採買",
+}
+NEW_GROCERIES = (
+    '2026-10-05 ! "全聯" "採買" ^ik-web-123\n'
+    "  Expenses:Daily:Groceries                              280 TWD\n"
+    "  Expenses:Food:Dinner                                  150 TWD\n"
+    "  Liabilities:Card:Cathay                              -430 TWD\n"
+)
+# The fields of the entry 採買與晚餐 as the ledger has them.
+SAME_GROCERIES = {
+    **GROCERIES,
+    "targets": [{"account": "雜貨", "amount": "300"}, {"account": "晚餐", "amount": "150"}],
+    "narration": "採買與晚餐",
+}
+SMALL = {"date": "2026-10-05", "source": "國泰卡", "target": "雜貨", "amount": "1"}
+
+
+def post(app: SpendingApp, path: str, body: object) -> tuple[int, Any]:
+    response = app.app.test_client().post(
+        path, data=json.dumps(body), content_type="application/json"
+    )
+    return response.status_code, response.get_json()
+
+
+def update(app: SpendingApp, body: object) -> tuple[int, Any]:
+    return post(app, UPDATE, body)
+
+
+def delete(app: SpendingApp, body: object) -> tuple[int, Any]:
+    return post(app, DELETE, body)
+
+
+def add(app: SpendingApp, body: object) -> tuple[int, Any]:
+    return post(app, "/spending/extension/AgentApi/transactions", body)
+
+
+def restarted(app: SpendingApp) -> SpendingApp:
+    main = app.txns.with_name("main.beancount")
+    return SpendingApp(create_app([str(main)], poll_watcher=True), app.txns)
+
+
+def entry_text(text: str, header: str) -> str:
+    """The lines of the entry that starts with header, without the blank line after it."""
+    start = text.index(header)
+    end = text.find("\n\n", start)
+    return text[start : len(text) if end == -1 else end + 1]
+
+
+def state_file(app: SpendingApp) -> Path:
+    return app.txns.parent / STATE
+
+
+def code_of(response: tuple[int, Any]) -> tuple[int, str]:
+    status, body = response
+    return status, body["error"]["code"]
+
+
+def test_update_replaces_the_entry_in_place(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_text(encoding="utf-8")
+    old = entry_text(before, GROCERIES_HEADER)
+
+    status, body = update(spending_app, {**GROCERIES, "id": id_})
+
+    new_id = pending_ids(spending_app, "2026-10-05")["採買"]
+    assert (status, body) == (
+        200,
+        {
+            "updated": True,
+            "previous_id": id_,
+            "id": new_id,
+            "key": "web-123",
+            "previous": old,
+            "entry": NEW_GROCERIES,
+            "ledger_errors": 0,
+            "reload_error": None,
+        },
+    )
+    after = spending_app.txns.read_text(encoding="utf-8")
+    assert after == before.replace(old, NEW_GROCERIES)
+    assert after.split("\n").index(NEW_GROCERIES.split("\n")[0]) == before.split("\n").index(
+        GROCERIES_HEADER
+    )
+    assert not state_file(spending_app).exists()
+
+    unchanged = {
+        "updated": False,
+        "previous_id": new_id,
+        "id": new_id,
+        "key": "web-123",
+        "previous": NEW_GROCERIES,
+        "entry": NEW_GROCERIES,
+        "ledger_errors": 0,
+        "reload_error": None,
+    }
+    assert update(spending_app, {**GROCERIES, "id": new_id}) == (200, unchanged)
+    # The old id finds the entry by its key, and it already has the requested text.
+    assert update(spending_app, {**GROCERIES, "id": id_}) == (200, unchanged)
+    assert spending_app.txns.read_text(encoding="utf-8") == after
+
+
+def test_update_keeps_an_entry_without_links_without_links(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-08-11")["停車"]
+    before = spending_app.txns.read_text(encoding="utf-8")
+    body = {"date": "2026-08-11", "source": "錢包", "target": "雜貨", "amount": "45"}
+
+    status, response = update(spending_app, {**body, "id": id_, "narration": "停車費"})
+
+    assert (status, response["updated"], response["key"]) == (200, True, None)
+    assert response["entry"] == (
+        '2026-08-11 ! "停車費"\n'
+        "  Expenses:Daily:Groceries                               45 TWD\n"
+        "  Assets:TW:Cash                                        -45 TWD\n"
+    )
+    old = entry_text(before, '2026-08-11 ! "停車"')
+    assert spending_app.txns.read_text(encoding="utf-8") == before.replace(old, response["entry"])
+    assert spending_app.day("2026-08-11")["transactions"][0]["id"] == response["id"]
+
+
+def test_update_keeps_every_link_of_the_entry(spending_app: SpendingApp) -> None:
+    with spending_app.txns.open("a", encoding="utf-8") as txns:
+        txns.write('\n2026-10-06 ! "多個 link" ^ik-multi ^receipt-7\n')
+        txns.write("  Expenses:Food:Dinner  5 TWD\n  Assets:TW:Cash\n")
+    id_ = pending_ids(spending_app, "2026-10-06")["多個 link"]
+    body = {"date": "2026-10-06", "source": "錢包", "target": "晚餐", "amount": "6"}
+
+    status, response = update(
+        spending_app, {**body, "narration": "改過", "id": id_, "key": "multi"}
+    )
+
+    assert (status, response["key"]) == (200, "multi")
+    assert response["entry"].startswith('2026-10-06 ! "改過" ^ik-multi ^receipt-7\n')
+    assert '2026-10-06 ! "改過" ^ik-multi ^receipt-7\n' in spending_app.txns.read_text("utf-8")
+
+
+def test_update_dry_run_writes_nothing(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+    old = entry_text(before.decode(), GROCERIES_HEADER)
+    shown = {
+        "updated": False,
+        "dry_run": True,
+        "previous_id": id_,
+        "id": id_,
+        "key": "web-123",
+        "previous": old,
+        "ledger_errors": 0,
+        "reload_error": None,
+    }
+
+    assert update(spending_app, {**GROCERIES, "id": id_, "dry_run": True}) == (
+        200,
+        {**shown, "entry": NEW_GROCERIES},
+    )
+    assert update(spending_app, {**SAME_GROCERIES, "id": id_, "dry_run": True}) == (
+        200,
+        {**shown, "entry": old},
+    )
+    assert spending_app.txns.read_bytes() == before
+
+
+def test_update_retry_after_a_later_update_is_stale(spending_app: SpendingApp) -> None:
+    id_a = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    to_b = {**GROCERIES, "id": id_a}
+    status, b = update(spending_app, to_b)
+    assert status == 200
+    status, c = update(spending_app, {**GROCERIES, "narration": "第三版", "id": b["id"]})
+    assert status == 200
+    after_c = spending_app.txns.read_bytes()
+
+    for body in (to_b, {**to_b, "dry_run": True}):
+        status, response = update(spending_app, body)
+        assert (status, response["error"]["code"]) == (409, "stale")
+        assert (response["id"], response["entry"]) == (c["id"], c["entry"])
+    assert spending_app.txns.read_bytes() == after_c
+
+
+@pytest.mark.parametrize("call", [update, delete])
+def test_entries_that_are_not_pending_are_refused(spending_app: SpendingApp, call: Any) -> None:
+    ids = pending_ids(spending_app, "2026-10-05", "2026-08-12")
+    fields = SMALL if call is update else {}
+    before = spending_app.txns.read_bytes()
+
+    status, body = call(spending_app, {**fields, "id": ids["退貨"]})
+    assert (status, body["error"]["code"], body["id"]) == (409, "approved", ids["退貨"])
+    assert body["entry"].startswith('2026-10-05 * "全聯" "退貨"\n')
+    status, body = call(spending_app, {**fields, "id": ids["待查"], "key": "odd"})
+    assert (status, body["error"]["code"], body["id"]) == (409, "not_pending", ids["待查"])
+    assert spending_app.txns.read_bytes() == before
+
+    # After the user approves it in fava, the id the agent saw is old and the key finds `*`.
+    old = ids["採買與晚餐"]
+    assert approve(spending_app, {"items": [{"id": old}]})[0] == 200
+    approved = spending_app.txns.read_bytes()
+    status, body = call(spending_app, {**fields, "id": old, "key": "web-123"})
+    assert (status, body["error"]["code"]) == (409, "approved")
+    assert body["entry"].startswith('2026-10-05 * "全聯" "採買與晚餐"')
+    assert spending_app.txns.read_bytes() == approved
+
+
+@pytest.mark.parametrize("call", [update, delete])
+def test_locating_refusals(spending_app: SpendingApp, call: Any) -> None:
+    ids = pending_ids(spending_app, "2026-10-05", "2026-08-10")
+    fields = SMALL if call is update else {}
+    gone = "0" * 32
+    before = spending_app.txns.read_bytes()
+
+    assert code_of(call(spending_app, {**fields, "key": "web-123"})) == (422, "missing")
+    assert call(spending_app, {**fields, "id": ""})[1]["error"]["field"] == "id"
+    status, body = call(spending_app, {**fields, "id": ids["採買與晚餐"], "key": "lunch"})
+    assert (status, body["error"]["code"], body["id"]) == (409, "key_mismatch", ids["採買與晚餐"])
+    assert code_of(call(spending_app, {**fields, "id": gone, "key": "nope"})) == (404, "not_found")
+    status, body = call(spending_app, {**fields, "id": gone})
+    assert (status, body["error"]["code"], "entry" in body) == (409, "stale", False)
+    assert spending_app.txns.read_bytes() == before
+
+    with spending_app.txns.open("a", encoding="utf-8") as txns:
+        txns.write('\n2026-10-06 ! "同一個 link"  ^ik-lunch\n  Expenses:Food:Dinner  1 TWD\n')
+        txns.write("  Assets:TW:Cash\n")
+    shared = spending_app.txns.read_bytes()
+    ids = pending_ids(spending_app, "2026-08-10")
+    for body in ({"id": ids["代墊午餐"]}, {"id": ids["代墊午餐"], "key": "lunch"}):
+        status, response = call(spending_app, {**fields, **body})
+        assert (status, response["error"]["code"]) == (409, "ambiguous_key")
+        assert response["id"] == ids["代墊午餐"]
+    assert spending_app.txns.read_bytes() == shared
+
+
+def test_update_rejects_what_add_rejects(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+    for change in (
+        {"targets": [{"account": "錢包", "amount": "1"}]},
+        {"targets": [{"account": "Expenses:Nope", "amount": "1"}]},
+        {"date": "2026-02-30"},
+        {"tags": ["bad tag"]},
+    ):
+        body = {**GROCERIES, **change}
+        added = add(spending_app, {**body, "key": "new"})
+        assert added[0] == 422
+        assert update(spending_app, {**body, "id": id_}) == added
+    assert update(spending_app, {**GROCERIES, "id": id_, "links": []})[1]["error"]["code"] == (
+        "unknown_field"
+    )
+    assert spending_app.txns.read_bytes() == before
+
+
+def test_update_drops_the_price_of_an_entry(spending_app: SpendingApp) -> None:
+    # 訂金 has a price, and its card posting has no amount for beancount to fill in.
+    id_ = pending_ids(spending_app, "2026-10-05")["訂金"]
+    body = {"date": "2026-10-05", "source": "國泰卡", "target": "晚餐", "amount": "337"}
+    status, response = update(spending_app, {**body, "payee": "Hotel", "id": id_})
+    assert (status, response["updated"]) == (200, True)
+    assert "@" in response["previous"]
+    assert "@" not in response["entry"]
+    assert spending_app.day("2026-10-05")["ledger_errors"] == 0
+
+
+def test_delete_takes_an_entry_with_a_price(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["訂金"]
+    before = spending_app.txns.read_text(encoding="utf-8")
+    status, body = delete(spending_app, {"id": id_})
+    assert (status, body["deleted"]) == (200, True)
+    # The response shows the entry as beancount loaded it, with the amount it filled in.
+    assert body["entry"].endswith(
+        "  Liabilities:Card:Cathay                          -337.050 TWD\n"
+    )
+    old = entry_text(before, '2026-10-05 ! "Hotel" "訂金"')
+    assert spending_app.txns.read_text(encoding="utf-8") == before.replace(old + "\n", "")
+
+
+@pytest.fixture
+def broker_spending(tmp_path: Path) -> SpendingApp:
+    shutil.copytree(SPENDING_LEDGER, tmp_path / "ledger")
+    with (tmp_path / "ledger" / "main.beancount").open("a", encoding="utf-8") as ledger:
+        ledger.write(BROKER_OPENS)
+    app = create_app([str(tmp_path / "ledger" / "main.beancount")], poll_watcher=True)
+    return SpendingApp(app, tmp_path / "ledger" / "txns.beancount")
+
+
+def test_a_trade_is_deleted_but_not_updated(broker_spending: SpendingApp) -> None:
+    app = broker_spending
+    assert post(app, "/spending/extension/AgentApi/trades", BUY)[0] == 201
+    id_ = app.day("2026-09-24")["transactions"][0]["id"]
+    before = app.txns.read_bytes()
+
+    body = {"date": "2026-09-24", "source": "交割戶", "target": "Expenses:Investing:Fees"}
+    status, response = update(app, {**body, "amount": "1", "id": id_, "key": "t1"})
+    assert (status, response["error"]["code"]) == (409, "not_updatable")
+    assert "delete" in response["error"]["message"]
+    assert "trades" in response["error"]["message"]
+    assert app.txns.read_bytes() == before
+
+    status, response = delete(app, {"id": id_, "key": "t1"})
+    assert (status, response["entry"]) == (200, BUY_ENTRY)
+    assert "^ik-t1" not in app.txns.read_text(encoding="utf-8")
+    assert app.day("2026-09-24")["ledger_errors"] == 0
+
+
+DUPLICATE_PLUGIN = """
+from beancount.core.data import Transaction
+
+__plugins__ = ["duplicate_parking"]
+
+
+def duplicate_parking(entries, options_map):
+    copies = [
+        e._replace(narration="複製的停車")
+        for e in entries
+        if isinstance(e, Transaction) and e.narration == "停車"
+    ]
+    return entries + copies, []
+"""
+
+
+@pytest.mark.parametrize(
+    ("module", "source", "names"),
+    [
+        ("duplicate_parking_plugin", DUPLICATE_PLUGIN, ["停車", "複製的停車"]),
+        ("flag_meta_plugin", FLAG_META_PLUGIN, ["停車"]),
+    ],
+)
+def test_entries_a_plugin_made_or_changed_are_not_editable(
+    tmp_path: Path, monkeypatch: Any, module: str, source: str, names: list[str]
+) -> None:
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / f"{module}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path / "plugins"))
+    shutil.copytree(SPENDING_LEDGER, tmp_path / "ledger")
+    main = tmp_path / "ledger" / "main.beancount"
+    main.write_text(f'plugin "{module}"\n' + main.read_text(encoding="utf-8"))
+    app = SpendingApp(
+        create_app([str(main)], poll_watcher=True), tmp_path / "ledger" / "txns.beancount"
+    )
+    ids = pending_ids(app, "2026-08-11")
+    assert sorted(ids) == sorted(names)
+    before = app.txns.read_bytes()
+    body = {"date": "2026-08-11", "source": "錢包", "target": "雜貨", "amount": "1"}
+
+    for name in names:
+        assert code_of(update(app, {**body, "id": ids[name]})) == (409, "not_editable")
+        assert code_of(delete(app, {"id": ids[name]})) == (409, "not_editable")
+    assert app.txns.read_bytes() == before
+
+
+def test_delete_removes_the_entry_and_one_blank_line(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_text(encoding="utf-8")
+    old = entry_text(before, GROCERIES_HEADER)
+    body = {"id": id_, "key": "web-123"}
+
+    assert delete(spending_app, body) == (
+        200,
+        {
+            "deleted": True,
+            "id": id_,
+            "key": "web-123",
+            "entry": old,
+            "ledger_errors": 0,
+            "reload_error": None,
+        },
+    )
+    assert spending_app.txns.read_text(encoding="utf-8") == before.replace(old + "\n", "")
+    assert not state_file(spending_app).exists()
+
+    assert code_of(delete(spending_app, body)) == (404, "not_found")
+    assert code_of(delete(restarted(spending_app), body)) == (404, "not_found")
+
+    # A new entry with the same key is another version: the old id never deletes it.
+    new = {"date": "2026-10-06", "source": "錢包", "target": "晚餐", "amount": "1"}
+    assert add(spending_app, {**new, "key": "web-123"})[0] == 201
+    recreated = spending_app.txns.read_bytes()
+    for app in (spending_app, restarted(spending_app)):
+        status, response = delete(app, body)
+        assert (status, response["error"]["code"]) == (409, "stale")
+        assert response["entry"].startswith("2026-10-06 ! ^ik-web-123\n")
+    assert spending_app.txns.read_bytes() == recreated
+
+
+def test_delete_retry_by_id_alone_is_stale(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-08-11")["停車"]
+    status, body = delete(spending_app, {"id": id_})
+    assert (status, body["key"]) == (200, None)
+    deleted = spending_app.txns.read_bytes()
+    assert code_of(delete(spending_app, {"id": id_})) == (409, "stale")
+    assert code_of(delete(restarted(spending_app), {"id": id_})) == (409, "stale")
+    assert spending_app.txns.read_bytes() == deleted
+
+
+def test_delete_refuses_identical_entries_without_a_key(spending_app: SpendingApp) -> None:
+    twin = '\n2026-10-07 ! "重複"\n  Expenses:Food:Dinner  5 TWD\n  Assets:TW:Cash\n'
+    with spending_app.txns.open("a", encoding="utf-8") as txns:
+        txns.write(twin * 2)
+    before = spending_app.txns.read_bytes()
+    ids = [txn["id"] for txn in spending_app.day("2026-10-07")["transactions"]]
+    assert len(set(ids)) == 2
+
+    for app in (spending_app, restarted(spending_app)):
+        for id_ in ids:
+            status, body = delete(app, {"id": id_})
+            assert (status, body["error"]["code"], body["id"]) == (409, "ambiguous_entry", id_)
+            assert body["entry"].startswith('2026-10-07 ! "重複"\n')
+    assert spending_app.txns.read_bytes() == before
+
+
+def test_delete_an_entry_in_the_main_file(spending_app: SpendingApp) -> None:
+    main, _ = with_entry_in_main(spending_app)
+    before_main, before_txns = main.read_text(encoding="utf-8"), spending_app.txns.read_bytes()
+    id_ = pending_ids(spending_app, "2026-10-05")["主檔中的待核准"]
+    assert delete(spending_app, {"id": id_})[0] == 200
+    assert main.read_text(encoding="utf-8") == before_main.replace(OTHER_FILE_ENTRY, "\n")
+    assert spending_app.txns.read_bytes() == before_txns
+
+
+LAYOUT = (
+    '2026-10-06 ! "前一筆"\n  Expenses:Food:Dinner  1 TWD\n  Assets:TW:Cash\n'
+    "\n"
+    '2026-10-06 ! "目標" ^ik-layout\n'
+    "  ; 縮排註解屬於這筆交易\n"
+    "  Expenses:Food:Dinner  2 TWD\n"
+    "  Assets:TW:Cash\n"
+    "\n"
+    "\n"
+    "; 未縮排的註解\n"
+    '2026-10-06 ! "最後一筆"\n  Expenses:Food:Dinner  3 TWD\n  Assets:TW:Cash\n'
+)
+
+
+@pytest.mark.parametrize("target", ["目標", "最後一筆"])
+@pytest.mark.parametrize("call", [update, delete])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("final_newline", [True, False])
+def test_edits_keep_the_file_layout(
+    spending_app: SpendingApp, target: str, call: Any, newline: str, final_newline: bool
+) -> None:
+    text = LAYOUT if final_newline else LAYOUT.removesuffix("\n")
+    spending_app.txns.write_bytes(text.replace("\n", newline).encode())
+    id_ = pending_ids(spending_app, "2026-10-06")[target]
+    old = entry_text(text, f'2026-10-06 ! "{target}"')
+    body = {"date": "2026-10-06", "source": "錢包", "target": "晚餐", "amount": "9"}
+
+    if call is update:
+        status, response = update(spending_app, {**body, "narration": "改過", "id": id_})
+        new = response["entry"] if old.endswith("\n") else response["entry"].removesuffix("\n")
+        expected = text.replace(old, new)
+    else:
+        status, response = delete(spending_app, {"id": id_})
+        expected = text.replace(old + "\n", "") if target == "目標" else text.replace(old, "")
+    assert status == 200, response
+    assert spending_app.txns.read_bytes() == expected.replace("\n", newline).encode()
+    assert spending_app.day("2026-10-06")["ledger_errors"] == 0
+
+
+class Crash(BaseException):
+    """The process stops between two steps, as when its container is killed."""
+
+
+def io_error(*_: object) -> None:
+    raise OSError(5, "Input/output error")
+
+
+def test_a_failed_intent_leaves_the_ledger_alone(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+
+    def disk_full(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(extension, "_save_pending", disk_full)
+    for call, body in (
+        (update, {**GROCERIES, "id": id_}),
+        (delete, {"id": id_, "key": "web-123"}),
+    ):
+        status, response = call(spending_app, body)
+        assert (status, response["error"]["code"]) == (500, "write_error")
+        assert "No space left on device" in response["error"]["message"]
+    assert spending_app.txns.read_bytes() == before
+    assert not state_file(spending_app).exists()
+
+
+def assert_locked(app: SpendingApp, id_: str) -> None:
+    for status, body in (
+        delete(app, {"id": id_, "key": "web-123"}),
+        update(app, {**GROCERIES, "id": id_}),
+        # Another entry in the same file.
+        delete(app, {"id": pending_ids(app, "2026-08-11")["停車"]}),
+        # The same key, and a new key that goes to the same file.
+        add(app, {**SMALL, "key": "web-123"}),
+        add(app, {**SMALL, "key": "brand-new"}),
+    ):
+        assert (status, body["error"]["code"]) == (409, "write_state_unknown"), body
+        assert str(state_file(app)) in body["error"]["message"]
+
+
+def test_a_failed_write_locks_its_key_and_file_until_the_owner_clears_it(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+    monkeypatch.setattr(extension, "_replace_file", io_error)
+
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert str(state_file(spending_app)) in body["error"]["message"]
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["op"], i["key"], i["target_file"], i["id"]) for i in pending] == [
+        ("delete", "web-123", str(spending_app.txns), id_)
+    ]
+    monkeypatch.undo()
+
+    # Neither fava's reload before each request nor a restart clears the lock.
+    assert_locked(spending_app, id_)
+    assert_locked(restarted(spending_app), id_)
+    assert spending_app.txns.read_bytes() == before
+
+    state_file(spending_app).unlink()
+    assert delete(spending_app, {"id": id_, "key": "web-123"})[0] == 200
+
+
+def test_a_crash_after_the_write_keeps_the_lock_across_a_restart(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    save = extension._save_pending
+
+    def crash_before_the_clear(path: Path, items: list[Any]) -> None:
+        if not items:
+            raise Crash
+        save(path, items)
+
+    monkeypatch.setattr(extension, "_save_pending", crash_before_the_clear)
+    with pytest.raises(Crash):
+        delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert GROCERIES_HEADER not in spending_app.txns.read_text(encoding="utf-8")
+    app = restarted(spending_app)
+    assert code_of(delete(app, {"id": id_, "key": "web-123"})) == (409, "write_state_unknown")
+    assert code_of(add(app, {**SAME_GROCERIES})) == (409, "write_state_unknown")
+
+
+def test_a_failed_clear_is_an_error_and_keeps_the_lock(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    save = extension._save_pending
+
+    def fail_the_clear(path: Path, items: list[Any]) -> None:
+        if not items:
+            io_error()
+        save(path, items)
+
+    monkeypatch.setattr(extension, "_save_pending", fail_the_clear)
+    status, body = update(spending_app, {**GROCERIES, "id": id_})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert NEW_GROCERIES in spending_app.txns.read_text(encoding="utf-8")
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["op"], i["key"]) for i in pending] == [("update", "web-123")]
+    new_id = pending_ids(spending_app, "2026-10-05")["採買"]
+    status, body = update(restarted(spending_app), {**GROCERIES, "id": new_id})
+    assert (status, body["error"]["code"]) == (409, "write_state_unknown")
+
+
+def fail_state_writes_after_the_ledger_write(monkeypatch: Any, *, restore: bool) -> None:
+    """After the ledger file is written, the state directory's fsync fails.
+
+    Without restore, rewriting the state file fails too, as on a disk gone read-only.
+    """
+    replace_file, fsync_dir = extension._replace_file, extension._fsync_dir
+    write_pending = extension._write_pending
+    written: list[bool] = []
+
+    def replace(*args: Any) -> bool:
+        written.append(replace_file(*args))
+        return written[-1]
+
+    def fsync(path: Path) -> None:
+        if any(written):
+            raise OSError("disk error")
+        fsync_dir(path)
+
+    def write(path: Path, items: Any) -> None:
+        if any(written) and not restore:
+            raise OSError(30, "Read-only file system")
+        write_pending(path, items)
+
+    monkeypatch.setattr(extension, "_replace_file", replace)
+    monkeypatch.setattr(extension, "_fsync_dir", fsync)
+    monkeypatch.setattr(extension, "_write_pending", write)
+
+
+def test_a_failed_fsync_after_removing_the_state_file_keeps_the_lock(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=True)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert "disk error" in body["error"]["message"]
+    assert GROCERIES_HEADER not in spending_app.txns.read_text(encoding="utf-8")
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["op"], i["key"], i["id"]) for i in pending] == [("delete", "web-123", id_)]
+    app = restarted(spending_app)
+    assert code_of(delete(app, {"id": id_, "key": "web-123"})) == (409, "write_state_unknown")
+    assert code_of(add(app, {**SAME_GROCERIES})) == (409, "write_state_unknown")
+    assert code_of(add(app, {**SMALL, "key": "brand-new"})) == (409, "write_state_unknown")
+
+    state_file(spending_app).unlink()
+    assert add(app, {**SAME_GROCERIES})[0] == 201
+
+
+def test_a_failed_fsync_after_replacing_the_state_file_keeps_every_item(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    main, _ = with_entry_in_main(spending_app)
+    ids = pending_ids(spending_app, "2026-10-05")
+    replace_file = extension._replace_file
+
+    def fail_main(path: str, old: bytes, new: bytes) -> bool:
+        if path == str(main):
+            io_error()
+        return replace_file(path, old, new)
+
+    monkeypatch.setattr(extension, "_replace_file", fail_main)
+    assert code_of(delete(spending_app, {"id": ids["主檔中的待核准"]})) == (500, "write_error")
+    monkeypatch.undo()
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=True)
+    status, body = update(spending_app, {**GROCERIES, "id": ids["採買與晚餐"]})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert NEW_GROCERIES in spending_app.txns.read_text(encoding="utf-8")
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["target_file"], i["op"]) for i in pending] == [
+        (str(main), "delete"),
+        (str(spending_app.txns), "update"),
+    ]
+    app = restarted(spending_app)
+    new_id = pending_ids(app, "2026-10-05")["採買"]
+    assert code_of(update(app, {**GROCERIES, "id": new_id})) == (409, "write_state_unknown")
+    assert code_of(delete(app, {"id": ids["主檔中的待核准"]})) == (409, "write_state_unknown")
+
+
+def test_a_lost_state_file_locks_this_process_and_says_so(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=False)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert not state_file(spending_app).exists()
+    assert "keeps a record" not in body["error"]["message"]
+    assert "Keeping a record of this write" in body["error"]["message"]
+    assert_locked(spending_app, id_)
+
+
+def test_a_failed_fsync_after_recording_the_intent_leaves_no_record(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+    monkeypatch.setattr(extension, "_fsync_dir", io_error)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert "the ledger is unchanged" in body["error"]["message"]
+    assert spending_app.txns.read_bytes() == before
+    assert not state_file(spending_app).exists()
+    assert delete(spending_app, {"id": id_, "key": "web-123"})[0] == 200
+
+
+def test_failed_writes_to_two_files_stay_locked(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    main, _ = with_entry_in_main(spending_app)
+    ids = pending_ids(spending_app, "2026-10-05")
+    monkeypatch.setattr(extension, "_replace_file", io_error)
+
+    assert code_of(delete(spending_app, {"id": ids["採買與晚餐"]})) == (500, "write_error")
+    # Another file and another key are not locked by the first failure.
+    assert code_of(delete(spending_app, {"id": ids["主檔中的待核准"]})) == (500, "write_error")
+    monkeypatch.undo()
+
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [i["target_file"] for i in pending] == [str(spending_app.txns), str(main)]
+    app = restarted(spending_app)
+    for id_ in (ids["採買與晚餐"], ids["主檔中的待核准"]):
+        assert code_of(delete(app, {"id": id_})) == (409, "write_state_unknown")
+
+
+def test_an_unreadable_state_file_locks_every_write(spending_app: SpendingApp) -> None:
+    id_ = pending_ids(spending_app, "2026-08-11")["停車"]
+    state_file(spending_app).write_text("{not json", encoding="utf-8")
+    assert code_of(delete(spending_app, {"id": id_})) == (409, "write_state_unknown")
+    assert code_of(add(spending_app, {**SMALL, "key": "brand-new"})) == (409, "write_state_unknown")
+
+
+@pytest.mark.parametrize(
+    "change", ["edit the file", "same key in another file", "drop the include"]
+)
+@pytest.mark.parametrize("call", [update, delete])
+def test_a_change_after_the_load_is_stale(
+    spending_app: SpendingApp, monkeypatch: Any, change: str, call: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    main = spending_app.txns.with_name("main.beancount")
+
+    def edit() -> None:
+        if change == "edit the file":
+            with spending_app.txns.open("a", encoding="utf-8") as txns:
+                txns.write("; written by an editor\n")
+        elif change == "same key in another file":
+            with main.open("a", encoding="utf-8") as file:
+                file.write('\n2026-10-06 ! "另一筆" ^ik-web-123\n  Expenses:Food:Dinner  1 TWD\n')
+                file.write("  Assets:TW:Cash\n")
+        else:
+            text = main.read_text(encoding="utf-8")
+            main.write_text(text.replace('include "txns.beancount"', ""), encoding="utf-8")
+
+    load_files = extension.AgentApi._load_files
+    loads = []
+
+    def edit_before_the_second_load(self: Any) -> Any:
+        loads.append(None)
+        if len(loads) == 2:
+            edit()
+            edited.append(spending_app.txns.read_bytes())
+        return load_files(self)
+
+    edited: list[bytes] = []
+    monkeypatch.setattr(extension.AgentApi, "_load_files", edit_before_the_second_load)
+    body = {**GROCERIES, "id": id_} if call is update else {"id": id_, "key": "web-123"}
+    assert code_of(call(spending_app, body)) == (409, "stale")
+    assert spending_app.txns.read_bytes() == edited[0]
+    assert not state_file(spending_app).exists()
+
+
+def test_add_before_the_reload_lands_sees_the_delete_and_the_update(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    ids = pending_ids(spending_app, "2026-10-05", "2026-08-10")
+    # Another request thread has claimed every reload and is still loading.
+    monkeypatch.setattr(FavaLedger, "changed", lambda _: False)
+
+    lunch = {"date": "2026-08-10", "source": "錢包", "target": "晚餐", "amount": "130"}
+    status, body = update(spending_app, {**lunch, "id": ids["代墊午餐"], "key": "lunch"})
+    assert status == 200
+    old = {**lunch, "amount": "120", "payee": "小明", "narration": "代墊午餐"}
+    status, response = add(
+        spending_app, {**old, "tags": ["reimburse"], "meta": {"note": "還代墊"}, "key": "lunch"}
+    )
+    assert (status, response["error"]["code"], response["entry"]) == (
+        409,
+        "key_conflict",
+        body["entry"],
+    )
+
+    # 代墊午餐 comes after 採買與晚餐 in the file, so the update left that entry's id alone.
+    assert delete(spending_app, {"id": ids["採買與晚餐"], "key": "web-123"})[0] == 200
+    status, body = add(spending_app, SAME_GROCERIES)
+    assert (status, body["created"]) == (201, True)
+    assert spending_app.txns.read_text(encoding="utf-8").count("^ik-web-123") == 1
+
+
+def test_update_delete_and_add_run_one_at_a_time(spending_app: SpendingApp) -> None:
+    ids = pending_ids(spending_app, "2026-10-05", "2026-08-11")
+    barrier = threading.Barrier(3, timeout=30)
+
+    def together(work: Callable[[], Any]) -> Callable[[], Any]:
+        def run() -> Any:
+            barrier.wait()
+            return work()
+
+        return run
+
+    def adds() -> list[int]:
+        return [add(spending_app, {**SMALL, "key": f"c{n}"})[0] for n in range(10)]
+
+    updated, deleted, added = run_together(
+        together(lambda: update(spending_app, {**GROCERIES, "id": ids["採買與晚餐"]})),
+        together(lambda: delete(spending_app, {"id": ids["停車"]})),
+        together(adds),
+        timeout=120,
+    )
+    assert (updated[0], deleted[0], added) == (200, 200, [201] * 10)
+    text = spending_app.txns.read_text(encoding="utf-8")
+    assert NEW_GROCERIES in text
+    assert '"停車"' not in text
+    assert all(text.count(f"^ik-c{n}\n") == 1 for n in range(10))
+    assert spending_app.day("2026-10-05")["ledger_errors"] == 0
+
+
+ACCOUNT_OPENS = """
+2026-01-01 open Assets:Old TWD
+2026-10-04 close Assets:Old
+2026-01-01 open Assets:Today TWD
+2026-10-05 close Assets:Today
+2027-01-01 open Assets:Future TWD
+  name-zh: "未來"
+"""
+
+
+def test_accounts_lists_the_accounts_open_today_or_later(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    with spending_app.txns.with_name("main.beancount").open("a", encoding="utf-8") as main:
+        main.write(ACCOUNT_OPENS)
+    monkeypatch.setattr(extension, "_today", lambda: datetime.date(2026, 10, 5))
+
+    def account(name: str, name_zh: str | None, currencies: list[str], opened: str) -> Any:
+        return {"account": name, "name_zh": name_zh, "open_date": opened, "currencies": currencies}
+
+    assert post(spending_app, ACCOUNTS, {}) == (
+        200,
+        {
+            "accounts": [
+                account("Assets:Future", "未來", ["TWD"], "2027-01-01"),
+                account("Assets:TW:Bank", "銀行", ["TWD"], "2026-01-01"),
+                account("Assets:TW:Cash", "錢包", ["TWD"], "2026-01-01"),
+                account("Assets:Today", None, ["TWD"], "2026-01-01"),
+                account("Assets:US:Bank", None, ["USD"], "2026-01-01"),
+                account("Expenses:Daily:Groceries", "日用/雜貨", ["TWD"], "2026-01-01"),
+                account("Expenses:Food:Dinner", "食物/晚餐", ["TWD", "USD"], "2026-01-01"),
+                account("Expenses:Travel", None, ["USD"], "2026-01-01"),
+                account("Liabilities:Card:Cathay", "國泰卡", ["TWD"], "2026-01-01"),
+            ],
+            "ledger_errors": 0,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "field", "code"), [([], "", "invalid_body"), ({"all": True}, "all", "unknown_field")]
+)
+def test_accounts_rejections(
+    spending_app: SpendingApp, body: object, field: str, code: str
+) -> None:
+    status, response = post(spending_app, ACCOUNTS, body)
+    assert (status, response["error"]["field"], response["error"]["code"]) == (422, field, code)
+
+
+def query(app: SpendingApp, text: str) -> list[list[Any]]:
+    body = call("query", {"query_string": text})
+    response = app.app.test_client().post(
+        "/spending/extension/AgentApi/mcp",
+        data=json.dumps(body),
+        content_type="application/json",
+        headers=mcp_headers(body),
+    )
+    result = response.get_json()["result"]
+    assert result["isError"] is False, result
+    return result["structuredContent"]["data"]["rows"]
+
+
+def test_select_id_and_entry_reads_every_kind_of_entry(broker_spending: SpendingApp) -> None:
+    app = broker_spending
+    trades = "/spending/extension/AgentApi/trades"
+    no_fee = {k: v for k, v in BUY.items() if k not in ("total", "fees_account")}
+    assert post(app, trades, {**no_fee, "fee": "0", "key": "t0"})[0] == 201
+    assert post(app, trades, BUY)[0] == 201
+    # The trade without a fee has no expense posting, so spending leaves it out.
+    spent = {txn["key"]: txn["id"] for txn in app.day("2026-09-24")["transactions"]}
+    assert list(spent) == ["t1"]
+
+    [(id_, entry)] = query(app, "SELECT DISTINCT id, entry WHERE 'ik-t1' IN links")
+    assert id_ == spent["t1"]
+    assert "cost=Cost(number=Decimal('100.5')" in entry
+    [(_, entry)] = query(app, "SELECT DISTINCT id, entry WHERE 'ik-t0' IN links")
+    assert "cost=Cost(number=Decimal('100.5')" in entry
+
+    [(id_, entry)] = query(app, "SELECT DISTINCT id, entry WHERE 'ik-lunch' IN links")
+    assert "tags=frozenset({'reimburse'})" in entry
+    assert "'note': '還代墊'" in entry
+
+    rows = query(app, "SELECT DISTINCT id, entry WHERE date = 2026-10-05")
+    entries = {id_: entry for id_, entry in rows}
+    assert len(entries) == 4
+    assert set(pending_ids(app, "2026-10-05").values()) < set(entries)
+    # A transfer has no expense posting, so only the query lists it.
+    assert any("narration='提款'" in entry for entry in entries.values())
+    assert any("price=32.1 TWD" in entry for entry in entries.values())
