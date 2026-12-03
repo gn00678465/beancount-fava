@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import builtins
 import datetime
+import http.client
 import json
 import os
 import shutil
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -15,13 +18,16 @@ from typing import Any, Self
 
 import fava.core as fava_core
 import pytest
+from cheroot.wsgi import Server
 from conftest import AGENT_TOKEN, REPO, docker, ledger_volume_of, running_fava
 from fava.application import create_app
 from fava.core import FavaLedger
 from fava.core.file import FileModule
+from fava.core.query_shell import QueryShell
 
 from beancount_agent_api import extension
 from beancount_agent_api.core import FIELDS, TRADE_FIELDS
+from beancount_agent_api.guard import guard, load_credentials
 
 AGENT_LEDGER = REPO / "tests" / "fixtures" / "agent-ledger"
 TXNS = AGENT_LEDGER / "txns" / "2026.beancount"
@@ -590,17 +596,213 @@ def test_mcp_query_matches_rest(in_process: InProcess) -> None:
     assert result["structuredContent"]["data"]["rows"][0] == ["Assets:TW:Cash", {"TWD": 4850}]
 
     result = in_process.result(call("query", {"query_string": "SELEC"}))
+    assert (result["isError"], result["structuredContent"]) == (True, {"error": QUERY_REJECTED})
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+
+    result = in_process.result(call("query", {"query_string": "SELECT FROM"}))
     assert (result["isError"], result["structuredContent"]) == (
         True,
         {"error": "Query parse error: syntax error."},
     )
-    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
 
     result = in_process.result(call("query", {}))
     assert (result["isError"], result["structuredContent"]) == (
         True,
         {"error": "Send 'query_string' as a string."},
     )
+
+
+QUERY_REJECTED = "Only SELECT, BALANCES, JOURNAL, and PRINT queries are allowed."
+
+
+class ShellSpy:
+    """Counts queries that reach fava's query shell and opens of one path."""
+
+    def __init__(self, monkeypatch: Any, path: Path) -> None:
+        self.queries: list[str] = []
+        self.opens = 0
+        execute = QueryShell.execute_query_serialised
+        real_open = builtins.open
+
+        def spy_execute(shell: QueryShell, entries: Any, query: str) -> Any:
+            self.queries.append(query)
+            return execute(shell, entries, query)
+
+        def spy_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(file) == str(path):
+                self.opens += 1
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(QueryShell, "execute_query_serialised", spy_execute)
+        monkeypatch.setattr(builtins, "open", spy_open)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{}, {"query_string": None}, {"query_string": ["SELECT"]}, {"query_string": {"q": "SELECT"}}],
+)
+def test_mcp_query_checks_the_type_before_the_statement(
+    in_process: InProcess, arguments: dict[str, Any]
+) -> None:
+    result = in_process.result(call("query", arguments))
+    assert (result["isError"], result["structuredContent"]) == (
+        True,
+        {"error": "Send 'query_string' as a string."},
+    )
+
+
+def test_mcp_query_runs_only_read_only_statements(
+    in_process: InProcess, tmp_path: Path, monkeypatch: Any
+) -> None:
+    target = tmp_path / "target.beancount"
+    target.write_text("; untouched\n", encoding="utf-8")
+    spy = ShellSpy(monkeypatch, target)
+    for query in (
+        ".help",
+        f".help {target}",
+        f"　.help {target}",
+        f"\u0085.help {target}",
+        "CREATE TABLE t (x int)",
+        f"RUN {target}",
+        "?",
+        f"!cat {target}",
+        "/* x */ .help",
+        "-- x\n.help",
+        "",
+        "SELECT_x",
+        "ſelect 1",
+    ):
+        result = in_process.result(call("query", {"query_string": query}))
+        assert (result["isError"], result["structuredContent"]) == (
+            True,
+            {"error": QUERY_REJECTED},
+        ), query
+    assert (spy.queries, spy.opens) == ([], 0)
+    assert target.read_text(encoding="utf-8") == "; untouched\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["ledger", "target.beancount"]
+
+    result = in_process.result(call("query", {"query_string": "BALANCES"}))
+    assert result["isError"] is False
+    assert result["structuredContent"]["data"]["rows"][0] == ["Assets:TW:Cash", {"TWD": 4850}]
+
+
+@pytest.mark.parametrize(
+    ("query", "kind"),
+    [
+        (BALANCES, "table"),
+        ("BALANCES", "table"),
+        ("　 select\naccount", "table"),
+        ("JOURNAL 'Assets:TW:Cash'", "table"),
+        ("PRINT", "string"),
+    ],
+)
+def test_query_keywords_keep_their_result_shape(
+    in_process: InProcess, query: str, kind: str
+) -> None:
+    rest = in_process.get("/api/query", query_string=query)
+    result = in_process.result(call("query", {"query_string": query}))
+    assert (rest.status_code, result["isError"]) == (200, False)
+    data = rest.get_json()["data"]
+    assert result["structuredContent"]["data"] == data
+    assert data["t"] == kind
+    if kind == "table":
+        assert data["rows"]
+    else:
+        assert isinstance(data["contents"], str)
+
+
+# Request targets go out unnormalized, as a client would send them to cheroot. A reverse
+# proxy that normalizes the path before fava sees it is not covered here.
+QUERY_HTTP_CASES = [
+    ("GET", "/agent/api/query?query_string=.help", 403),
+    ("GET", "/agent/api/query?query_string=%E3%80%80.help", 403),
+    ("GET", "/agent/api/query?query_string=%C2%85.help", 403),
+    ("GET", "/agent/api/query?query_string=%0D.help", 403),
+    ("GET", "/agent/api/query?query_string=%00.help", 403),
+    ("GET", "/agent/api/query?query_string=CREATE%20TABLE%20t%20(x%20int)", 403),
+    ("GET", "/agent/api/query/?query_string=.help", 403),
+    ("GET", "/agent/api/%71uery?query_string=.help", 403),
+    ("GET", "/agent/x/../api/query?query_string=.help", 403),
+    ("GET", "/agent/api/%71uery", 400),
+    ("GET", "/agent/api/%2571uery?query_string=.help", 404),
+    ("GET", "/agent/api/QUERY?query_string=.help", 404),
+    ("GET", "/agent//api/query?query_string=.help", 403),
+    ("HEAD", "/agent/api/query?query_string=.help", 403),
+    ("OPTIONS", "/agent/api/query?query_string=.help", 403),
+    ("POST", "/agent/api/query?query_string=.help", 403),
+    ("GET", "/agent/api/query?query_string=SELECT%201&query_string=.help", 403),
+    ("GET", "/agent/api/query?query_string=.help&query_string=SELECT%201", 403),
+    ("GET", "/agent/api/query?query_string=%FF", 403),
+    ("GET", "/agent/api/query?query_string=SELECT%20%FF", 500),
+    ("GET", "/agent/api/query?query_string=BALANCES", 200),
+]
+
+
+def raw_request(port: int, method: str, target: str, token: str) -> tuple[int, bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.putrequest(method, target, skip_accept_encoding=True)
+        connection.putheader("Authorization", f"Bearer {token}")
+        connection.endheaders()
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def guarded_port(tmp_path: Path) -> Iterator[int]:
+    shutil.copytree(AGENT_LEDGER, tmp_path / "ledger")
+    token = tmp_path / "agent-token"
+    token.write_text(f"{AGENT_TOKEN}\n")
+    app = create_app([str(tmp_path / "ledger" / "main.beancount")], poll_watcher=True)
+    app.wsgi_app = guard(app.wsgi_app, load_credentials({"AGENT_API_TOKEN_FILE": str(token)}))
+    server = Server(("127.0.0.1", 0), app)
+    server.prepare()
+    threading.Thread(target=server.serve, daemon=True).start()
+    yield server.bind_addr[1]
+    server.stop()
+
+
+@pytest.mark.parametrize(("method", "target", "status"), QUERY_HTTP_CASES)
+def test_guarded_query_over_http(
+    guarded_port: int, tmp_path: Path, monkeypatch: Any, method: str, target: str, status: int
+) -> None:
+    spy = ShellSpy(monkeypatch, tmp_path / "target.beancount")
+    code, body = raw_request(guarded_port, method, target, AGENT_TOKEN)
+    assert code == status
+    if status == 403:
+        assert body in (b"403 Forbidden", b"")
+        assert spy.queries == []
+    assert spy.opens == 0
+
+
+def test_guarded_query_does_not_open_a_named_path(
+    guarded_port: int, tmp_path: Path, monkeypatch: Any
+) -> None:
+    target = tmp_path / "target.beancount"
+    target.write_text("; untouched\n", encoding="utf-8")
+    spy = ShellSpy(monkeypatch, target)
+    for query in (f".help {target}", f"\n.help {target}", f"RUN {target}", f"!cat {target}"):
+        url = f"/agent/api/query?query_string={urllib.parse.quote(query)}"
+        assert raw_request(guarded_port, "GET", url, AGENT_TOKEN) == (403, b"403 Forbidden")
+    assert (spy.queries, spy.opens) == ([], 0)
+    assert target.read_text(encoding="utf-8") == "; untouched\n"
+
+    status, body = raw_request(
+        guarded_port, "GET", "/agent/api/query?query_string=BALANCES", AGENT_TOKEN
+    )
+    assert (status, json.loads(body)["data"]["t"]) == (200, "table")
+
+
+def test_guarded_query_in_the_image(fava: Fava) -> None:
+    original = fava.txns()
+    for method, target, status in QUERY_HTTP_CASES:
+        assert raw_request(fava.port, method, target, AGENT_TOKEN)[0] == status, (method, target)
+    assert fava.txns() == original
+
+    status, body = fava.request("GET", "/api/query?query_string=BALANCES")
+    assert (status, body["data"]["rows"][0]) == (200, ["Assets:TW:Cash", {"TWD": 4850}])
 
 
 def test_mcp_add_transaction_writes_the_entry(in_process: InProcess) -> None:
