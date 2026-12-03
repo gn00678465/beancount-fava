@@ -28,7 +28,7 @@ flowchart LR
 | Agent | Bearer token | 讀 fava `/api/` 的 GET 端點。經由 `AgentApi` 讀花費與帳戶清單、新增 `!` 交易、更新或刪除 `!` 交易、核准 `!` 交易 |
 | 其他 | 沒有或無效 | 一律 401 |
 
-Agent 不能修改或刪除交易。這些請求回 403。
+Agent 不能用 fava 自己的端點修改或刪除交易（這些請求回 403），也不能經由任何端點修改或刪除 `*`（已核准）交易。
 
 `POST approve` 只給 tars 的 daemon 在使用者於網頁按下核准時呼叫。端點本身不分辨呼叫者：持有 agent token 的任何程式都能核准。聊天中的 agent 不核准，這個限制由 daemon 與 Skill 負責。
 
