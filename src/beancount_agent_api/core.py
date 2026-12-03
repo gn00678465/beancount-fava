@@ -203,6 +203,8 @@ CENT = Decimal("0.01")
 AMOUNT_LIMIT = Decimal(10) ** 15
 # 'targets' replaces 'target' and 'amount'; parse_add_request checks that pair itself.
 REQUIRED = ("source", "key")
+# update finds its entry by 'id'; 'key' there only cross-checks the entry it found.
+UPDATE_REQUIRED = ("source",)
 MAX_TARGETS = 20
 TARGET_FIELDS = ("account", "amount")
 # The link charset of beancount's lexer (lexer.l).
@@ -228,12 +230,47 @@ RESERVED_META_KEYS = frozenset({"time", "filename", "lineno"})
 MAX_DAYS_AHEAD = 366
 
 
+@dataclass(frozen=True)
+class EntryFields:
+    """The fields of a plain transaction that add and update share; update has no key."""
+
+    date: datetime.date
+    time: str | None
+    source: str
+    targets: tuple[Target, ...]
+    currency: str
+    narration: str
+    payee: str | None
+    tags: frozenset[str]
+    meta: tuple[tuple[str, str], ...]
+
+
 def parse_add_request(
     raw: object, accounts: Accounts, tz: datetime.tzinfo, today: datetime.date
 ) -> AddRequest | Rejection:
     if (rejection := _check_fields(raw, FIELD_TYPES)) is not None:
         return rejection
     assert isinstance(raw, dict)
+    fields = _parse_entry_fields(raw, accounts, tz, today, REQUIRED)
+    if isinstance(fields, Rejection):
+        return fields
+    return AddRequest(**vars(fields), key=raw["key"], dry_run=raw.get("dry_run", False))
+
+
+def parse_update_request(
+    raw: dict[str, Any], accounts: Accounts, tz: datetime.tzinfo, today: datetime.date
+) -> EntryFields | Rejection:
+    """The new fields of an update whose body already passed parse_update_body."""
+    return _parse_entry_fields(raw, accounts, tz, today, UPDATE_REQUIRED)
+
+
+def _parse_entry_fields(
+    raw: dict[str, Any],
+    accounts: Accounts,
+    tz: datetime.tzinfo,
+    today: datetime.date,
+    required: tuple[str, ...],
+) -> EntryFields | Rejection:
     if "targets" in raw:
         for field in ("target", "amount"):
             if field in raw:
@@ -243,7 +280,9 @@ def parse_add_request(
                     "Send either 'target' and 'amount', or 'targets', not both.",
                 )
     for field in ("source", "target", "amount", "key"):
-        if field not in raw and (field in REQUIRED or "targets" not in raw):
+        if field not in raw and (
+            field in required or (field in ("target", "amount") and "targets" not in raw)
+        ):
             return Rejection(field, "missing", f"Send {field!r}.")
     # Each target as (account field, account text, amount field, amount text); the single
     # target keeps its own field names in rejections.
@@ -254,9 +293,10 @@ def parse_add_request(
     else:
         pairs = [("target", raw["target"], "amount", raw["amount"])]
 
-    key = _parse_key(raw)
-    if isinstance(key, Rejection):
-        return key
+    if "key" in raw:
+        key = _parse_key(raw)
+        if isinstance(key, Rejection):
+            return key
 
     when = _parse_when(raw, tz, today)
     if isinstance(when, Rejection):
@@ -318,7 +358,7 @@ def parse_add_request(
                 f"{account.name} accepts only {', '.join(sorted(account.currencies))}.",
             )
 
-    return AddRequest(
+    return EntryFields(
         date=date,
         time=local_time,
         source=source.name,
@@ -328,8 +368,6 @@ def parse_add_request(
         payee=note.payee,
         tags=note.tags,
         meta=note.meta,
-        key=key,
-        dry_run=raw.get("dry_run", False),
     )
 
 
@@ -712,6 +750,10 @@ def _entry_meta(meta: tuple[tuple[str, str], ...], time: str | None) -> dict[str
 
 
 def build_transaction(req: AddRequest) -> Transaction:
+    return build_entry(req, frozenset({req.link}))
+
+
+def build_entry(req: EntryFields | AddRequest, links: frozenset[str]) -> Transaction:
     return create.transaction(
         meta=_entry_meta(req.meta, req.time),
         date=req.date,
@@ -719,7 +761,7 @@ def build_transaction(req: AddRequest) -> Transaction:
         payee=req.payee,
         narration=req.narration,
         tags=req.tags,
-        links=frozenset({req.link}),
+        links=links,
         # The key check compares printed entries, so the targets keep the request's order.
         postings=[
             *(
@@ -924,3 +966,214 @@ def flag_offset(data: bytes, lineno: int) -> int | None:
             return None
     match = HEADER_FLAG_RE.match(data, start)
     return None if match is None else match.start(1)
+
+
+@dataclass(frozen=True)
+class Locator:
+    id: str
+    key: str | None
+
+
+UPDATE_FIELD_TYPES: Mapping[str, tuple[Callable[[object], bool], str]] = {
+    "id": (_is_string, "string"),
+    **FIELD_TYPES,
+}
+DELETE_FIELD_TYPES: Mapping[str, tuple[Callable[[object], bool], str]] = {
+    "id": (_is_string, "string"),
+    "key": (_is_string, "string"),
+}
+
+
+def parse_update_body(raw: object) -> Locator | Rejection:
+    return _parse_locator(raw, UPDATE_FIELD_TYPES)
+
+
+def parse_delete_request(raw: object) -> Locator | Rejection:
+    return _parse_locator(raw, DELETE_FIELD_TYPES)
+
+
+def _parse_locator(
+    raw: object, types: Mapping[str, tuple[Callable[[object], bool], str]]
+) -> Locator | Rejection:
+    if (rejection := _check_fields(raw, types)) is not None:
+        return rejection
+    assert isinstance(raw, dict)
+    # A key alone cannot tell the version the user saw from a later one with the same link.
+    if not raw.get("id"):
+        return Rejection(
+            "id",
+            "missing",
+            "Send 'id', the entry's id from spending or SELECT DISTINCT id, entry.",
+        )
+    if "key" in raw:
+        key = _parse_key(raw)
+        if isinstance(key, Rejection):
+            return key
+    return Locator(raw["id"], raw.get("key"))
+
+
+@dataclass(frozen=True)
+class Located:
+    entry: Transaction
+    # The id named another version of the entry; only the key found this one.
+    stale: bool
+
+
+@dataclass(frozen=True)
+class Refusal:
+    status: int
+    rejection: Rejection
+    entry: Transaction | None = None
+
+
+def ik_keys(entry: Transaction) -> list[str]:
+    return sorted(link.removeprefix("ik-") for link in entry.links if link.startswith("ik-"))
+
+
+def locate(transactions: Sequence[Transaction], locator: Locator) -> Located | Refusal:
+    holders: dict[str, list[Transaction]] = {}
+    matched = None
+    for txn in transactions:
+        for link in txn.links:
+            if link.startswith("ik-"):
+                holders.setdefault(link, []).append(txn)
+        if matched is None and hash_entry(txn) == locator.id:
+            matched = txn
+    link = None if locator.key is None else f"ik-{locator.key}"
+    if link is not None and len(holders.get(link, ())) > 1:
+        return Refusal(409, _shared(link), matched)
+    if matched is not None:
+        if link is not None and link not in matched.links:
+            return Refusal(
+                409,
+                Rejection("key", "key_mismatch", f"The entry with this id has no ^{link}."),
+                matched,
+            )
+        target, stale = matched, False
+    elif link is None:
+        return Refusal(409, STALE)
+    elif link not in holders:
+        return Refusal(
+            404, Rejection("key", "not_found", f"No transaction in the ledger has ^{link}.")
+        )
+    else:
+        target, stale = holders[link][0], True
+    for shared in sorted(target.links):
+        if len(holders.get(shared, ())) > 1:
+            return Refusal(409, _shared(shared), target)
+    return Located(target, stale)
+
+
+def _shared(link: str) -> Rejection:
+    return Rejection(
+        "key",
+        "ambiguous_key",
+        f"More than one transaction has ^{link}; ask the user to fix the ledger in fava.",
+    )
+
+
+STALE = Rejection(
+    "id", "stale", "The ledger no longer has the version of the entry with this id; read it again."
+)
+
+
+def identical_pending(transactions: Iterable[Transaction], target: Transaction) -> int:
+    """How many pending transactions equal the target, apart from their place in a file."""
+    same = _without_place(target)
+    return sum(1 for txn in transactions if txn.flag == "!" and _without_place(txn) == same)
+
+
+def _without_place(txn: Transaction) -> Transaction:
+    def strip(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if meta is None:
+            return None
+        return {key: value for key, value in meta.items() if key not in ("filename", "lineno")}
+
+    return txn._replace(
+        meta=strip(txn.meta), postings=[p._replace(meta=strip(p.meta)) for p in txn.postings]
+    )
+
+
+def parse_accounts_request(raw: object) -> Rejection | None:
+    if not isinstance(raw, dict):
+        return Rejection(
+            "", "invalid_body", "Send {} as the body, with Content-Type: application/json."
+        )
+    for field in raw:
+        return Rejection(field, "unknown_field", f"Remove {field!r}; send an empty object.")
+    return None
+
+
+def open_accounts(
+    opens: Iterable[Open], closes: Iterable[Close], today: datetime.date
+) -> list[dict[str, Any]]:
+    """Each account open today or later, with the rules of Accounts.from_directives."""
+    close_dates = {close.account: close.date for close in closes}
+    found: dict[str, dict[str, Any] | None] = {}
+    for open_ in opens:
+        name = open_.account
+        if name in found:
+            continue
+        close = close_dates.get(name)
+        # Like _resolve, the close date itself still takes entries.
+        if close is not None and close < today:
+            found[name] = None
+            continue
+        name_zh = open_.meta.get("name-zh")
+        found[name] = {
+            "account": name,
+            "name_zh": name_zh if isinstance(name_zh, str) and name_zh else None,
+            "open_date": open_.date.isoformat(),
+            "currencies": sorted(open_.currencies or ()),
+        }
+    return [account for name in sorted(found) if (account := found[name]) is not None]
+
+
+def replace_entry_lines(data: bytes, lineno: int, text: str) -> bytes | None:
+    """The file with the entry on line `lineno` replaced by `text`, in the file's newline.
+
+    None when the file has no such line or is not UTF-8.
+    """
+    found = _entry_span(data, lineno)
+    if found is None:
+        return None
+    lines, start, end = found
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+    new = newline.join(text.rstrip("\n").split("\n"))
+    if lines[end - 1].endswith("\n"):
+        new += newline
+    return "".join([*lines[:start], new, *lines[end:]]).encode()
+
+
+def delete_entry_lines(data: bytes, lineno: int) -> bytes | None:
+    """The file without the entry on line `lineno` and at most one blank line after it."""
+    found = _entry_span(data, lineno)
+    if found is None:
+        return None
+    lines, start, end = found
+    if end < len(lines) and not lines[end].strip():
+        end += 1
+    return "".join([*lines[:start], *lines[end:]]).encode()
+
+
+def _entry_span(data: bytes, lineno: int) -> tuple[list[str], int, int] | None:
+    """The file's lines and the span of the entry that starts on line `lineno`.
+
+    The span follows fava's find_entry_lines, so it is the slice fava's editor shows.
+    """
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        return None
+    # Only \n ends a line for beancount's line numbers; str.splitlines also splits on \r.
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1].removesuffix("\n")
+    if not lines[-1]:
+        lines.pop()
+    start = lineno - 1
+    if not 0 <= start < len(lines):
+        return None
+    end = start + 1
+    while end < len(lines) and lines[end].strip() and not re.match(r"\S", lines[end][0]):
+        end += 1
+    return lines, start, end
