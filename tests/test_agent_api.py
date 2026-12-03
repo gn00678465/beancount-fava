@@ -2723,6 +2723,119 @@ def test_a_failed_clear_is_an_error_and_keeps_the_lock(
     assert (status, body["error"]["code"]) == (409, "write_state_unknown")
 
 
+def fail_state_writes_after_the_ledger_write(monkeypatch: Any, *, restore: bool) -> None:
+    """After the ledger file is written, the state directory's fsync fails.
+
+    Without restore, rewriting the state file fails too, as on a disk gone read-only.
+    """
+    replace_file, fsync_dir = extension._replace_file, extension._fsync_dir
+    write_pending = extension._write_pending
+    written: list[bool] = []
+
+    def replace(*args: Any) -> bool:
+        written.append(replace_file(*args))
+        return written[-1]
+
+    def fsync(path: Path) -> None:
+        if any(written):
+            raise OSError("disk error")
+        fsync_dir(path)
+
+    def write(path: Path, items: Any) -> None:
+        if any(written) and not restore:
+            raise OSError(30, "Read-only file system")
+        write_pending(path, items)
+
+    monkeypatch.setattr(extension, "_replace_file", replace)
+    monkeypatch.setattr(extension, "_fsync_dir", fsync)
+    monkeypatch.setattr(extension, "_write_pending", write)
+
+
+def test_a_failed_fsync_after_removing_the_state_file_keeps_the_lock(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=True)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert "disk error" in body["error"]["message"]
+    assert GROCERIES_HEADER not in spending_app.txns.read_text(encoding="utf-8")
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["op"], i["key"], i["id"]) for i in pending] == [("delete", "web-123", id_)]
+    app = restarted(spending_app)
+    assert code_of(delete(app, {"id": id_, "key": "web-123"})) == (409, "write_state_unknown")
+    assert code_of(add(app, {**SAME_GROCERIES})) == (409, "write_state_unknown")
+    assert code_of(add(app, {**SMALL, "key": "brand-new"})) == (409, "write_state_unknown")
+
+    state_file(spending_app).unlink()
+    assert add(app, {**SAME_GROCERIES})[0] == 201
+
+
+def test_a_failed_fsync_after_replacing_the_state_file_keeps_every_item(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    main, _ = with_entry_in_main(spending_app)
+    ids = pending_ids(spending_app, "2026-10-05")
+    replace_file = extension._replace_file
+
+    def fail_main(path: str, old: bytes, new: bytes) -> bool:
+        if path == str(main):
+            io_error()
+        return replace_file(path, old, new)
+
+    monkeypatch.setattr(extension, "_replace_file", fail_main)
+    assert code_of(delete(spending_app, {"id": ids["主檔中的待核准"]})) == (500, "write_error")
+    monkeypatch.undo()
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=True)
+    status, body = update(spending_app, {**GROCERIES, "id": ids["採買與晚餐"]})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert NEW_GROCERIES in spending_app.txns.read_text(encoding="utf-8")
+    pending = json.loads(state_file(spending_app).read_text(encoding="utf-8"))["pending"]
+    assert [(i["target_file"], i["op"]) for i in pending] == [
+        (str(main), "delete"),
+        (str(spending_app.txns), "update"),
+    ]
+    app = restarted(spending_app)
+    new_id = pending_ids(app, "2026-10-05")["採買"]
+    assert code_of(update(app, {**GROCERIES, "id": new_id})) == (409, "write_state_unknown")
+    assert code_of(delete(app, {"id": ids["主檔中的待核准"]})) == (409, "write_state_unknown")
+
+
+def test_a_lost_state_file_locks_this_process_and_says_so(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    fail_state_writes_after_the_ledger_write(monkeypatch, restore=False)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert not state_file(spending_app).exists()
+    assert "keeps a record" not in body["error"]["message"]
+    assert "Keeping a record of this write" in body["error"]["message"]
+    assert_locked(spending_app, id_)
+
+
+def test_a_failed_fsync_after_recording_the_intent_leaves_no_record(
+    spending_app: SpendingApp, monkeypatch: Any
+) -> None:
+    id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
+    before = spending_app.txns.read_bytes()
+    monkeypatch.setattr(extension, "_fsync_dir", io_error)
+    status, body = delete(spending_app, {"id": id_, "key": "web-123"})
+    monkeypatch.undo()
+
+    assert (status, body["error"]["code"]) == (500, "write_error")
+    assert "the ledger is unchanged" in body["error"]["message"]
+    assert spending_app.txns.read_bytes() == before
+    assert not state_file(spending_app).exists()
+    assert delete(spending_app, {"id": id_, "key": "web-123"})[0] == 200
+
+
 def test_failed_writes_to_two_files_stay_locked(
     spending_app: SpendingApp, monkeypatch: Any
 ) -> None:

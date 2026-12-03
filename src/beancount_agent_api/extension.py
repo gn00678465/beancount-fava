@@ -81,6 +81,9 @@ class AgentApi(FavaExtensionBase):
         # thread finishes loading, the ledger lacks the new link, so a retry must also find
         # the entries this process wrote here, and must not find what it replaced.
         self._written: dict[str, Transaction | _Replaced] = {}
+        # Writes of unknown outcome that the state file failed to keep. Only this process
+        # still refuses writes to their files and keys, and a restart forgets them.
+        self._lost: list[dict[str, Any]] = []
 
     @extension_endpoint("transactions", ["POST"])
     def transactions(self) -> Response:
@@ -512,6 +515,7 @@ class AgentApi(FavaExtensionBase):
         only after the file reads back as written. A crash or failure in between leaves the
         record, and every later write to that file or key is refused until the owner checks
         the ledger and deletes the record: no reload or restart can tell how far it got.
+        A record the state file fails to keep blocks those writes only until a restart.
         """
         path, lineno = target.meta["filename"], target.meta["lineno"]
         data = files[path]
@@ -546,34 +550,59 @@ class AgentApi(FavaExtensionBase):
                 failed = (
                     f"Recording the write in {state} failed ({error}); the ledger is unchanged."
                 )
+                if _lists(state, intent):
+                    failed += (
+                        f" {state} may still list this write; until the owner deletes that "
+                        f"item, no write to {path} or this key runs."
+                    )
                 return _error(Rejection("", "write_error", failed), 500)
+
+            def unknown(what: str) -> Response:
+                return self._unknown_write(state, intent, path, op, what)
+
             try:
                 replaced = _replace_file(path, data, written)
             except OSError as error:
                 _notify(self.ledger, path)
-                return _unknown_write(state, path, op, f"Writing {path} failed ({error})")
+                return unknown(f"Writing {path} failed ({error})")
             if not replaced:
                 try:
                     _remove_pending(state, intent)
                 except (OSError, ValueError) as error:
-                    return _unknown_write(state, path, op, f"Clearing {state} failed ({error})")
+                    return unknown(f"Clearing {state} failed ({error})")
                 return self._refuse(Refusal(409, STALE, target))
             _notify(self.ledger, path)
             try:
                 back = Path(path).read_bytes()
             except OSError as error:
-                return _unknown_write(state, path, op, f"Reading {path} back failed ({error})")
+                return unknown(f"Reading {path} back failed ({error})")
             if back != written:
-                return _unknown_write(
-                    state, path, op, f"Another program wrote {path} while this write ran"
-                )
+                return unknown(f"Another program wrote {path} while this write ran")
             try:
                 _remove_pending(state, intent)
             except (OSError, ValueError) as error:
-                return _unknown_write(
-                    state, path, op, f"{path} was written, but clearing {state} failed ({error})"
-                )
+                return unknown(f"{path} was written, but clearing {state} failed ({error})")
         return None
+
+    def _unknown_write(
+        self, state: Path, intent: dict[str, Any], path: str, op: str, what: str
+    ) -> Response:
+        """A 500 for a write of unknown outcome; it says the record is kept only if it is."""
+        if _lists(state, intent):
+            record = (
+                f"{state} keeps a record of this write, and no write to {path} or this key "
+                "runs until the owner checks the file in fava, fixes it, and deletes that record."
+            )
+        else:
+            self._lost.append(intent)
+            log.error("%s does not list a write of unknown outcome: %s", state, intent)
+            record = (
+                f"Keeping a record of this write in {state} also failed. No write to {path} or "
+                "this key runs until fava restarts, and none is refused after that, so the "
+                "owner must check the file in fava and fix it first."
+            )
+        message = f"{what}; the entry may or may not be {op}d. {record} Do not retry."
+        return _error(Rejection("", "write_error", message), 500)
 
     def _record(self, target: Transaction, new: Transaction | None) -> None:
         replaced = _Replaced(hash_entry(target), new)
@@ -589,6 +618,16 @@ class AgentApi(FavaExtensionBase):
     def _unknown(self, keys: set[str | None], files: set[str], ids: set[str]) -> Response | None:
         """A refusal when the state file lists an unfinished write to a key, file, or id."""
         state = self._state_path()
+        lost = _matching(self._lost, keys, files, ids)
+        if lost:
+            unrecorded = Rejection(
+                "",
+                "write_state_unknown",
+                f"An earlier write may have left a ledger file partly changed, and {state} "
+                "failed to record it. Ask the owner to check the ledger in fava, fix it, and "
+                "restart fava. Until then this file and key take no writes.",
+            )
+            return _error(unrecorded, 409, pending=lost)
         try:
             items = _read_pending(state)
         except (OSError, ValueError) as error:
@@ -599,13 +638,7 @@ class AgentApi(FavaExtensionBase):
                 "ask the owner to check the ledger in fava, fix it, and delete that file.",
             )
             return _error(unreadable, 409)
-        hits = [
-            item
-            for item in items
-            if (item.get("key") is not None and item.get("key") in keys)
-            or item.get("target_file") in files
-            or item.get("id") in ids
-        ]
+        hits = _matching(items, keys, files, ids)
         if not hits:
             return None
         unknown = Rejection(
@@ -740,13 +773,16 @@ def _place(entry: Directive) -> tuple[object, object]:
     return entry.meta.get("filename"), entry.meta.get("lineno")
 
 
-def _unknown_write(state: Path, path: str, op: str, what: str) -> Response:
-    message = (
-        f"{what}; the entry may or may not be {op}d. {state} keeps a record of this write, "
-        f"and no write to {path} or this key runs until the owner checks the file in fava, "
-        "fixes it, and deletes that record. Do not retry."
-    )
-    return _error(Rejection("", "write_error", message), 500)
+def _matching(
+    items: list[dict[str, Any]], keys: set[str | None], files: set[str], ids: set[str]
+) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in items
+        if (item.get("key") is not None and item.get("key") in keys)
+        or item.get("target_file") in files
+        or item.get("id") in ids
+    ]
 
 
 def _replace_file(path: str, old: bytes, new: bytes) -> bool:
@@ -776,22 +812,58 @@ def _read_pending(path: Path) -> list[dict[str, Any]]:
     return items
 
 
+def _lists(path: Path, item: dict[str, Any]) -> bool:
+    try:
+        return item in _read_pending(path)
+    except (OSError, ValueError):
+        return False
+
+
 def _add_pending(path: Path, item: dict[str, Any]) -> None:
-    _save_pending(path, [*_read_pending(path), item])
+    _change_pending(path, _read_pending(path), item, add=True)
 
 
 def _remove_pending(path: Path, item: dict[str, Any]) -> None:
-    items = _read_pending(path)
-    items.remove(item)
-    _save_pending(path, items)
+    _change_pending(path, _read_pending(path), item, add=False)
+
+
+def _change_pending(
+    path: Path, items: list[dict[str, Any]], item: dict[str, Any], *, add: bool
+) -> None:
+    """Add or remove one item durably; on failure, put the old items back and raise.
+
+    The unlink or rename can succeed before the directory fsync fails. Left as is, the file
+    would lose a write of unknown outcome or keep one that never started. The put-back skips
+    the directory fsync that just failed; callers check the file to learn what it holds.
+    """
+    if add:
+        changed = [*items, item]
+    else:
+        changed = list(items)
+        changed.remove(item)
+    try:
+        _save_pending(path, changed)
+    except OSError:
+        try:
+            if items:
+                _write_pending(path, items)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as error:
+            log.error("cannot put back %s: %s", path, error)
+        raise
 
 
 def _save_pending(path: Path, items: Sequence[dict[str, Any]]) -> None:
     """Replace the state file atomically and durably; no items removes it."""
-    if not items:
+    if items:
+        _write_pending(path, items)
+    else:
         path.unlink(missing_ok=True)
-        _fsync_dir(path.parent)
-        return
+    _fsync_dir(path.parent)
+
+
+def _write_pending(path: Path, items: Sequence[dict[str, Any]]) -> None:
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         with temporary.open("wb") as file:
@@ -801,7 +873,6 @@ def _save_pending(path: Path, items: Sequence[dict[str, Any]]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    _fsync_dir(path.parent)
 
 
 def _fsync_dir(path: Path) -> None:
