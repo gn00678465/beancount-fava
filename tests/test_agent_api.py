@@ -2275,6 +2275,22 @@ def test_update_keeps_an_entry_without_links_without_links(spending_app: Spendin
     assert spending_app.day("2026-08-11")["transactions"][0]["id"] == response["id"]
 
 
+def test_update_keeps_every_link_of_the_entry(spending_app: SpendingApp) -> None:
+    with spending_app.txns.open("a", encoding="utf-8") as txns:
+        txns.write('\n2026-10-06 ! "多個 link" ^ik-multi ^receipt-7\n')
+        txns.write("  Expenses:Food:Dinner  5 TWD\n  Assets:TW:Cash\n")
+    id_ = pending_ids(spending_app, "2026-10-06")["多個 link"]
+    body = {"date": "2026-10-06", "source": "錢包", "target": "晚餐", "amount": "6"}
+
+    status, response = update(
+        spending_app, {**body, "narration": "改過", "id": id_, "key": "multi"}
+    )
+
+    assert (status, response["key"]) == (200, "multi")
+    assert response["entry"].startswith('2026-10-06 ! "改過" ^ik-multi ^receipt-7\n')
+    assert '2026-10-06 ! "改過" ^ik-multi ^receipt-7\n' in spending_app.txns.read_text("utf-8")
+
+
 def test_update_dry_run_writes_nothing(spending_app: SpendingApp) -> None:
     id_ = pending_ids(spending_app, "2026-10-05")["採買與晚餐"]
     before = spending_app.txns.read_bytes()
