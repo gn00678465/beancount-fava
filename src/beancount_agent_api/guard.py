@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import jwt
+from werkzeug.wrappers import Request
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +45,20 @@ def allowed(principal: Principal, method: str, path: str) -> bool:
         and rule.path.fullmatch(path) is not None
         for rule in POLICY
     )
+
+
+QUERY_PATH = re.compile(r"/[^/]+/api/query")
+# BQL keywords match in ASCII only, so a character that folds to one under Unicode rules does
+# not pass; the lookahead keeps Unicode \w, so no letter may extend the keyword.
+READ_ONLY_QUERY = re.compile(r"(?ai:SELECT|BALANCES|JOURNAL|PRINT)(?![\w.])")
+
+
+def is_read_only_query(query: str) -> bool:
+    # The query shell strips the line with str.strip() before it picks a command, so strip
+    # the same way to see the first token it dispatches on. Once that token is a BQL keyword
+    # the parser reads one statement and treats ";" to the end of the line as a comment, so
+    # text after a ";" or newline needs no check of its own.
+    return READ_ONLY_QUERY.match(query.strip()) is not None
 
 
 # A browser sends one JWT for its whole Access session, and verifying its RSA signature costs
@@ -163,8 +178,15 @@ def guard(app: WSGIApp, credentials: Credentials) -> WSGIApp:
                 "401 Unauthorized",
                 [("WWW-Authenticate", 'Bearer realm="fava"')],
             )
-        if not allowed(principal, environ["REQUEST_METHOD"], environ.get("PATH_INFO", "")):
+        path = environ.get("PATH_INFO", "")
+        if not allowed(principal, environ["REQUEST_METHOD"], path):
             return _deny(start_response, "403 Forbidden", [])
+        if principal is Principal.AGENT and QUERY_PATH.fullmatch(path):
+            # Flask parses request.args with this parser, so the guard checks the values fava
+            # will run. fava reads only the first value; a later one is checked all the same.
+            args = Request(environ, populate_request=False).args
+            if not all(is_read_only_query(query) for query in args.getlist("query_string")):
+                return _deny(start_response, "403 Forbidden", [])
         return app(environ, start_response)
 
     return guarded

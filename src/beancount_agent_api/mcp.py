@@ -17,6 +17,7 @@ from fava.json_api import json_err, json_success
 from flask import Response, request
 
 from beancount_agent_api.core import MAX_TARGETS, REQUIRED, TRADE_REQUIRED
+from beancount_agent_api.guard import is_read_only_query
 
 if TYPE_CHECKING:
     from beancount_agent_api.extension import AgentApi
@@ -86,6 +87,10 @@ def _query(ext: AgentApi, arguments: Mapping[str, object]) -> Response:
     query_string = arguments.get("query_string")
     if not isinstance(query_string, str):
         return json_err("Send 'query_string' as a string.", HTTPStatus.BAD_REQUEST)
+    if not is_read_only_query(query_string):
+        return json_err(
+            "Only SELECT, BALANCES, JOURNAL, and PRINT queries are allowed.", HTTPStatus.FORBIDDEN
+        )
     try:
         result = g.ledger.query_shell.execute_query_serialised(
             g.filtered.entries_with_all_prices, query_string
@@ -119,7 +124,8 @@ TOOLS = (
     Tool(
         "query",
         "Run a Beancount Query Language (BQL) query against the ledger, such as "
-        '"SELECT account, sum(position) GROUP BY account". Same data as GET /api/query.',
+        '"SELECT account, sum(position) GROUP BY account". Same data as GET /api/query. '
+        "Only SELECT, BALANCES, JOURNAL, and PRINT statements are accepted.",
         {
             "type": "object",
             "properties": {"query_string": _string("The BQL query to run.")},

@@ -16,7 +16,7 @@ flowchart LR
     Agent["Agent<br>Claude Code"] -->|"區網 http://192.168.2.11:5656<br>Authorization: Bearer"| Guard
     subgraph Container["fava container（port 5000）"]
         Guard["guard<br>檢查憑證與路徑"] --> Fava["fava 網頁與 /api/"]
-        Guard --> Ext["AgentApi extension<br>transactions、trades、spending、approve、mcp"]
+        Guard --> Ext["AgentApi extension<br>transactions、trades、spending、approve、<br>update、delete、accounts、mcp"]
         Ext --> Fava
     end
     Fava --> Ledger[("ledger 檔<br>/ledger")]
@@ -25,10 +25,10 @@ flowchart LR
 | 身分 | 憑證 | 可以做的事 |
 |---|---|---|
 | 瀏覽器 | Cloudflare Access 的 JWT | fava 的全部功能，包含核准、修改、刪除交易 |
-| Agent | Bearer token | 讀 fava `/api/` 的 GET 端點。經由 `AgentApi` 讀花費、新增 `!` 交易、核准 `!` 交易 |
+| Agent | Bearer token | 讀 fava `/api/` 的 GET 端點。經由 `AgentApi` 讀花費與帳戶清單、新增 `!` 交易、更新或刪除 `!` 交易、核准 `!` 交易 |
 | 其他 | 沒有或無效 | 一律 401 |
 
-Agent 不能修改或刪除交易。這些請求回 403。
+Agent 不能用 fava 自己的端點修改或刪除交易（這些請求回 403），也不能經由任何端點修改或刪除 `*`（已核准）交易。
 
 `POST approve` 只給 tars 的 daemon 在使用者於網頁按下核准時呼叫。端點本身不分辨呼叫者：持有 agent token 的任何程式都能核准。聊天中的 agent 不核准，這個限制由 daemon 與 Skill 負責。
 
@@ -209,7 +209,7 @@ Claude Code 只在啟動時讀環境變數。設定環境變數之前就在執�
 | container 停止，log 有 `AGENT_API_TOKEN_FILE cannot be read` 或 `names an empty file` | token 檔讀不到或是空的。檢查步驟 1 的擁有者與步驟 3 的 Path。 |
 | container 停止，log 有 `is not set; Cloudflare Access needs both variables` | 只設定了一個 `CF_ACCESS_*` 變數。兩個都要設定。 |
 | agent 得到 401 | token 與 token 檔的內容不同，或 Claude Code 在設定環境變數之前就啟動。 |
-| agent 得到 403 | agent 送了 PUT 或 DELETE 到 `/api/`，或開了 fava 網頁路徑。這些路徑不開放給 agent。 |
+| agent 得到 403 | agent 送了 PUT 或 DELETE 到 `/api/`，或開了 fava 網頁路徑。這些路徑不開放給 agent。`GET /api/query` 回 403 時，`query_string` 不是以 `SELECT`、`BALANCES`、`JOURNAL` 或 `PRINT` 開頭的唯讀查詢。 |
 | 寫入端點或 MCP 端點回 404 | `main.beancount` 沒有步驟 4 的那一行。 |
 | 從 Cloudflare 網址登入後仍然 401 | `CF_ACCESS_AUD` 或 `CF_ACCESS_TEAM_DOMAIN` 不對，或 container 連不到 `<team>.cloudflareaccess.com`。 |
 | `claude mcp list` 顯示 `Pending approval` | 依步驟 6 的第 3 項核准 `beancount`。 |

@@ -8,24 +8,39 @@ from zoneinfo import ZoneInfo
 import fava.core  # noqa: F401  # fava.beans.str raises a circular ImportError unless fava.core loads first
 import pytest
 from beancount import loader
-from beancount.core.data import Close, Open
+from beancount.core.data import Close, Open, Transaction
 from fava.beans import create
+from fava.beans.funcs import hash_entry
 from fava.beans.str import to_string
 
 from beancount_agent_api.core import (
     Accounts,
     AddRequest,
     ApproveItem,
+    EntryFields,
+    Located,
+    Locator,
+    Refusal,
     Rejection,
     Target,
     TradeRequest,
+    build_entry,
     build_trade,
     build_transaction,
+    delete_entry_lines,
     flag_offset,
+    identical_pending,
+    locate,
+    open_accounts,
+    parse_accounts_request,
     parse_add_request,
     parse_approve_request,
+    parse_delete_request,
     parse_spending_request,
     parse_trade_request,
+    parse_update_body,
+    parse_update_request,
+    replace_entry_lines,
     spending,
 )
 
@@ -809,3 +824,308 @@ def test_trade_ambiguous_account_lists_candidates() -> None:
         "'交割戶' matches more than one account; send one of the candidates.",
         ("Assets:Broker:Other", "Assets:Broker:Settlement"),
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ([], ("", "invalid_body")),
+        ({"key": "d1"}, ("id", "missing")),
+        ({"id": ""}, ("id", "missing")),
+        ({"id": 1}, ("id", "invalid_type")),
+        ({"id": "x", "key": "bad key"}, ("key", "invalid_key")),
+        ({"id": "x", "link": "ik-d1"}, ("link", "unknown_field")),
+    ],
+)
+def test_update_body_needs_an_id(raw: object, expected: tuple[str, str]) -> None:
+    assert code(parse_update_body(raw)) == expected
+
+
+def test_update_body_names_the_entry() -> None:
+    assert parse_update_body({**DINNER, "id": "x"}) == Locator("x", "d1")
+    assert parse_update_body({"id": "x", "narration": "晚餐"}) == Locator("x", None)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("x", ("", "invalid_body")),
+        ({}, ("id", "missing")),
+        ({"key": "d1"}, ("id", "missing")),
+        ({"id": "x", "dry_run": True}, ("dry_run", "unknown_field")),
+        ({"id": "x", "key": None}, ("key", "invalid_type")),
+    ],
+)
+def test_delete_rejections(raw: object, expected: tuple[str, str]) -> None:
+    assert code(parse_delete_request(raw)) == expected
+
+
+def test_delete_names_the_entry() -> None:
+    assert parse_delete_request({"id": "x"}) == Locator("x", None)
+    assert parse_delete_request({"id": "x", "key": "d1"}) == Locator("x", "d1")
+
+
+def update(accounts: Accounts, **changes: object) -> EntryFields | Rejection:
+    raw = {**DINNER, "id": "x", **changes}
+    return parse_update_request(
+        {k: v for k, v in raw.items() if v is not None}, accounts, TZ, TODAY
+    )
+
+
+def test_update_fields_match_the_add_fields(accounts: Accounts) -> None:
+    added = parse(accounts, narration="晚餐", tags=["t"], meta={"note": "n"})
+    updated = update(accounts, narration="晚餐", tags=["t"], meta={"note": "n"})
+    assert isinstance(added, AddRequest), added
+    assert isinstance(updated, EntryFields), updated
+    assert to_string(build_entry(updated, frozenset({"ik-d1"})), 61, 2) == to_string(
+        build_transaction(added), 61, 2
+    )
+
+
+def test_update_without_a_key_adds_no_link(accounts: Accounts) -> None:
+    updated = update(accounts, key=None)
+    assert isinstance(updated, EntryFields), updated
+    assert build_entry(updated, frozenset()).links == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"target": "Expenses:Nope"}, ("target", "unknown_account")),
+        ({"source": None}, ("source", "missing")),
+        ({"amount": "-1"}, ("amount", "invalid_amount")),
+        ({"date": "2026-02-30"}, ("date", "invalid_date")),
+        ({"targets": [{"account": "錢包", "amount": "1"}], "target": None, "amount": None},
+         ("targets[0].account", "not_expense_account")),
+        ({"targets": [], "target": None, "amount": None}, ("targets", "missing")),
+        ({"source": "悠遊卡"}, ("source", "account_closed")),
+    ],
+)  # fmt: skip
+def test_update_rejects_what_add_rejects(
+    accounts: Accounts, changes: dict[str, object], expected: tuple[str, str]
+) -> None:
+    raw = {**DINNER, **changes}
+    added = parse_add_request({k: v for k, v in raw.items() if v is not None}, accounts, TZ, TODAY)
+    assert code(added) == expected
+    assert code(update(accounts, **changes)) == expected
+
+
+PENDING_LEDGER = """
+2026-01-01 open Assets:Cash TWD
+2026-01-01 open Expenses:Food TWD
+
+2026-09-01 ! "one" ^ik-a
+  Expenses:Food   10 TWD
+  Assets:Cash
+
+2026-09-02 ! "two" ^ik-b
+  Expenses:Food   20 TWD
+  Assets:Cash
+
+2026-09-03 ! "twin"
+  Expenses:Food   30 TWD
+  Assets:Cash
+
+2026-09-03 ! "twin"
+  Expenses:Food   30 TWD
+  Assets:Cash
+
+2026-09-04 ! "dup-1" ^ik-dup
+  Expenses:Food   40 TWD
+  Assets:Cash
+
+2026-09-04 ! "dup-2" ^ik-dup
+  Expenses:Food   40 TWD
+  Assets:Cash
+"""
+
+
+@pytest.fixture(scope="module")
+def pending() -> dict[str, Transaction]:
+    entries, errors, _ = loader.load_string(PENDING_LEDGER)
+    assert errors == []
+    txns = [entry for entry in entries if isinstance(entry, Transaction)]
+    named = {txn.narration: txn for txn in txns}
+    named["twin"], named["twin-2"] = txns[2], txns[3]
+    return named
+
+
+def located(pending: dict[str, Transaction], id_: str, key: str | None) -> object:
+    result = locate(list(pending_entries(pending)), Locator(id_, key))
+    if isinstance(result, Refusal):
+        entry = result.entry.narration if result.entry is not None else None
+        return result.status, result.rejection.code, entry
+    return result.entry.narration, result.stale
+
+
+def pending_entries(pending: dict[str, Transaction]) -> list[Transaction]:
+    return sorted(
+        {id(txn): txn for txn in pending.values()}.values(), key=lambda t: t.meta["lineno"]
+    )
+
+
+def test_locate_by_id_and_key(pending: dict[str, Transaction]) -> None:
+    one, two = hash_entry(pending["one"]), hash_entry(pending["two"])
+    twin = hash_entry(pending["twin"])
+    assert located(pending, one, None) == ("one", False)
+    assert located(pending, one, "a") == ("one", False)
+    assert located(pending, twin, None) == ("twin", False)
+    assert located(pending, one, "b") == (409, "key_mismatch", "one")
+    assert located(pending, "0" * 32, None) == (409, "stale", None)
+    assert located(pending, "0" * 32, "zzz") == (404, "not_found", None)
+    # The key names a pending entry, but not the version the caller saw.
+    assert located(pending, "0" * 32, "b") == ("two", True)
+    assert located(pending, two, "b") == ("two", False)
+
+
+def test_locate_refuses_a_shared_link(pending: dict[str, Transaction]) -> None:
+    dup = hash_entry(pending["dup-1"])
+    one = hash_entry(pending["one"])
+    assert located(pending, dup, None) == (409, "ambiguous_key", "dup-1")
+    assert located(pending, dup, "dup") == (409, "ambiguous_key", "dup-1")
+    # A matching id never skips the shared link check.
+    assert located(pending, one, "dup") == (409, "ambiguous_key", "one")
+    assert located(pending, "0" * 32, "dup") == (409, "ambiguous_key", None)
+
+
+def test_identical_pending_ignores_position(pending: dict[str, Transaction]) -> None:
+    entries = pending_entries(pending)
+    assert identical_pending(entries, pending["twin"]) == 2
+    assert identical_pending(entries, pending["one"]) == 1
+    approved = pending["twin-2"]._replace(flag="*")
+    assert identical_pending([pending["twin"], approved], pending["twin"]) == 1
+
+
+def test_located_is_a_value() -> None:
+    entries, _, _ = loader.load_string(PENDING_LEDGER)
+    txn = next(entry for entry in entries if isinstance(entry, Transaction))
+    assert Located(txn, False) == Located(txn, False)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, ("", "invalid_body")), ([], ("", "invalid_body")), ({"x": 1}, ("x", "unknown_field"))],
+)
+def test_accounts_request_is_an_empty_object(raw: object, expected: tuple[str, str]) -> None:
+    assert code(parse_accounts_request(raw)) == expected
+
+
+def test_accounts_request_accepts_an_empty_object() -> None:
+    assert parse_accounts_request({}) is None
+
+
+ACCOUNTS_LEDGER = """
+2026-01-01 open Assets:Cash TWD,USD
+  name-zh: "錢包"
+2026-01-01 open Expenses:Food
+  name-zh: ""
+2026-01-01 open Expenses:Gone TWD
+2026-01-01 open Expenses:Today TWD
+2026-01-01 open Expenses:Later TWD
+2026-12-01 open Expenses:Future TWD
+  name-zh: "未來"
+2026-05-01 open Assets:Cash EUR
+  name-zh: "第二次開戶"
+2026-09-29 close Expenses:Gone
+2026-09-30 close Expenses:Today
+2027-01-01 close Expenses:Later
+"""
+
+
+def test_open_accounts() -> None:
+    entries, _, _ = loader.load_string(ACCOUNTS_LEDGER)
+    opens = [entry for entry in entries if isinstance(entry, Open)]
+    closes = [entry for entry in entries if isinstance(entry, Close)]
+    assert open_accounts(opens, closes, TODAY) == [
+        {
+            "account": "Assets:Cash",
+            "name_zh": "錢包",
+            "open_date": "2026-01-01",
+            "currencies": ["TWD", "USD"],
+        },
+        {"account": "Expenses:Food", "name_zh": None, "open_date": "2026-01-01", "currencies": []},
+        {
+            "account": "Expenses:Future",
+            "name_zh": "未來",
+            "open_date": "2026-12-01",
+            "currencies": ["TWD"],
+        },
+        {
+            "account": "Expenses:Later",
+            "name_zh": None,
+            "open_date": "2026-01-01",
+            "currencies": ["TWD"],
+        },
+        {
+            "account": "Expenses:Today",
+            "name_zh": None,
+            "open_date": "2026-01-01",
+            "currencies": ["TWD"],
+        },
+    ]
+
+
+ENTRY_FILE = (
+    "2026-09-01 * \"before\"\n"
+    "  Expenses:Food   1 TWD\n"
+    "  Assets:Cash\n"
+    "\n"
+    "2026-09-02 ! \"target\"\n"
+    "  ; an indented comment belongs to the entry\n"
+    "  Expenses:Food   2 TWD\n"
+    "  Assets:Cash\n"
+    "\n"
+    "\n"
+    "; an unindented comment after two blank lines\n"
+    "2026-09-03 * \"after\"\n"
+    "  Expenses:Food   3 TWD\n"
+    "  Assets:Cash\n"
+)  # fmt: skip
+NEW_TEXT = '2026-09-02 ! "new"\n  Expenses:Food   5 TWD\n  Assets:Cash\n'
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_replace_entry_lines_keeps_the_layout(newline: str) -> None:
+    data = ENTRY_FILE.replace("\n", newline).encode()
+    expected = (
+        ENTRY_FILE.replace(
+            '2026-09-02 ! "target"\n  ; an indented comment belongs to the entry\n'
+            "  Expenses:Food   2 TWD\n  Assets:Cash\n",
+            NEW_TEXT,
+        )
+        .replace("\n", newline)
+        .encode()
+    )
+    assert replace_entry_lines(data, 5, NEW_TEXT) == expected
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_delete_entry_lines_takes_one_blank_line(newline: str) -> None:
+    data = ENTRY_FILE.replace("\n", newline).encode()
+    expected = (
+        ENTRY_FILE.replace(
+            '2026-09-02 ! "target"\n  ; an indented comment belongs to the entry\n'
+            "  Expenses:Food   2 TWD\n  Assets:Cash\n\n",
+            "",
+        )
+        .replace("\n", newline)
+        .encode()
+    )
+    assert delete_entry_lines(data, 5) == expected
+
+
+def test_entry_lines_at_the_end_without_a_final_newline() -> None:
+    data = b'2026-09-01 * "a"\n  Expenses:Food   1 TWD\n  Assets:Cash\n\n2026-09-02 ! "b"\n  X  1 TWD\n  Y'
+    assert (
+        delete_entry_lines(data, 5)
+        == b'2026-09-01 * "a"\n  Expenses:Food   1 TWD\n  Assets:Cash\n\n'
+    )
+    assert replace_entry_lines(data, 5, '2026-09-02 ! "c"\n  Z\n') == (
+        b'2026-09-01 * "a"\n  Expenses:Food   1 TWD\n  Assets:Cash\n\n2026-09-02 ! "c"\n  Z'
+    )
+
+
+def test_entry_lines_past_the_end() -> None:
+    assert delete_entry_lines(b"a\n", 3) is None
+    assert replace_entry_lines(b"a\n", 3, "b\n") is None
+    assert delete_entry_lines(b"\xff\n", 1) is None

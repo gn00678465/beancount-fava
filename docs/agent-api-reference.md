@@ -15,6 +15,7 @@ fava container 讀取這些變數。
 | `CF_ACCESS_TEAM_DOMAIN` | `https://<team>.cloudflareaccess.com` | JWT 的 `iss` 必須等於這個值。公鑰從 `<值>/cdn-cgi/access/certs` 取得。 |
 | `CF_ACCESS_AUD` | `<aud-tag>` | JWT 的 `aud` 必須等於這個值。 |
 | `FAVA_HOST` | `0.0.0.0` | fava 監聽的位址。image 的預設值是 `0.0.0.0`，port 固定是 5000。 |
+| `AGENT_API_WRITE_STATE_FILE` | `/ledger/.agent-api-write-unknown.json` | `update` 與 `delete` 的狀態檔路徑。不設定時是主檔所在目錄的 `.agent-api-write-unknown.json`。見 `update` 與 `delete` 的寫入。 |
 
 至少要設定 `AGENT_API_TOKEN_FILE`，或同時設定兩個 `CF_ACCESS_*` 變數。只設定一個 `CF_ACCESS_*` 變數時，container 停止。
 
@@ -44,12 +45,15 @@ flowchart TD
 | 身分 | method | 路徑 | 結果 |
 |---|---|---|---|
 | 瀏覽器 | 全部 | 全部 | 交給 fava |
+| agent | `GET` | `/<bfile>/api/query`，`query_string` 不是唯讀查詢 | `403 Forbidden` |
 | agent | `GET` | `/<bfile>/api/<endpoint>` | 交給 fava |
 | agent | `POST` | `/<bfile>/extension/AgentApi/<endpoint>` | 交給 extension |
 | agent | 全部 | `/<bfile>/extension/AgentApi/mcp` | 交給 extension |
 | agent | 其他 | 其他 | `403 Forbidden` |
 
 `<endpoint>` 是一段路徑，不含 `/`。401 的 header 有 `WWW-Authenticate: Bearer realm="fava"`。401 與 403 的 body 是純文字的狀態列。
+
+唯讀查詢是去掉前後空白後以 `SELECT`、`BALANCES`、`JOURNAL` 或 `PRINT` 開頭的字串。關鍵字不分大小寫，後面不能緊接字母、數字、`_` 或 `.`。同一個請求帶多個 `query_string` 時，每個都要符合，否則 guard 回 403，請求不會交給 fava。沒有 `query_string` 時照常交給 fava，由 fava 回錯誤。瀏覽器的請求不做這項檢查。
 
 ## fava 的 GET 端點
 
@@ -60,7 +64,7 @@ fava 1.30.16 的 GET 端點都開放給 agent：`account_report`、`balance_shee
 | 用途 | 請求 | 回應中要讀的欄位 |
 |---|---|---|
 | 讀帳戶 | `GET /<bfile>/api/ledger_data` | `data.accounts` 是帳戶全名。`data.account_details["<帳戶>"].meta["name-zh"]` 是中文別名。 |
-| 查交易 | `GET /<bfile>/api/query?query_string=<BQL>` | `data.rows` 與 `data.types`。 |
+| 查交易 | `GET /<bfile>/api/query?query_string=<BQL>` | `data.rows` 與 `data.types`。`PRINT` 的結果是 `data.contents` 文字。只接受 `SELECT`、`BALANCES`、`JOURNAL`、`PRINT`，其他敘述回 403。 |
 | 查帳本錯誤 | `GET /<bfile>/api/errors` | `data` 是錯誤清單。 |
 
 fava 的 PUT 與 DELETE 端點對 agent 回 403：`PUT` 的 `add_document`、`add_entries`、`attach_document`、`format_source`、`move`、`source`、`source_slice`、`upload_import_file`，以及 `DELETE` 的 `document`、`source_slice`。
@@ -483,6 +487,202 @@ flowchart TD
 | `invalid_type` | 該欄位，例如 `items[0]` | `items` 不是陣列、項目不是物件、`id` 不是 string，或 `key` 不是 string 也不是 `null`。 |
 | `too_many` | `items` | 超過 50 筆。 |
 
+## `POST /<bfile>/extension/AgentApi/update`
+
+以請求的欄位整筆取代一筆待核准（`!`）的一般交易。只改那筆交易在檔案中的行，其他行不變。買股交易不能更新，見 `not_updatable`。body 是 JSON 物件，`Content-Type` 是 `application/json`。MCP 沒有對應的 tool。
+
+### 欄位
+
+接受 `POST transactions` 的全部欄位，加上 `id`。`date`、`time`、`source`、`target`、`amount`、`targets`、`currency`、`narration`、`payee`、`tags`、`meta`、`dry_run` 的規則與 422 的 `code` 都和 `POST transactions` 相同。帳戶清單取自這次請求自己載入的帳本。
+
+| 欄位 | 必填 | 型別 | 規則 |
+|---|---|---|---|
+| `id` | 是 | string | 要更新的交易的 `id`，取自 `POST spending` 或 BQL `SELECT DISTINCT id, entry`。代表使用者看到的版本。空字串視同缺少。 |
+| `key` | 否 | string | 那筆交易的 `^ik-<key>`，字元規則同 `POST transactions`。用來交叉檢查，以及在 `id` 過期時判斷重送的結果。不寫進新交易。 |
+
+新交易的內容：
+
+- flag 固定是 `!`。
+- links 與原交易相同，包含原本的 `^ik-<key>`。原交易沒有 link 時，新交易也沒有。請求不能改 link。
+- `payee`、`narration`、`tags`、`meta` 與 posting 全部取自請求。原交易的 metadata、`@` price 與縮排註解不保留。
+- 新交易寫在原交易的位置，首行行號不變。換行字元沿用檔案原本的 LF 或 CRLF。
+
+### 回應
+
+請求：
+
+```json
+{"id": "1a59d87c592ae7f575056acb123a720a", "key": "web-123", "date": "2026-10-05", "source": "國泰卡", "targets": [{"account": "雜貨", "amount": "280"}, {"account": "晚餐", "amount": "150"}], "payee": "全聯", "narration": "採買"}
+```
+
+回應：
+
+```json
+{"updated": true, "previous_id": "1a59d87c592ae7f575056acb123a720a", "id": "f1702dc6c5eb68809bc7626935de71a8", "key": "web-123", "previous": "2026-10-05 ! \"全聯\" \"採買與晚餐\" ^ik-web-123\n  Expenses:Daily:Groceries                              300 TWD\n  Expenses:Food:Dinner                                  150 TWD\n  Liabilities:Card:Cathay                              -450 TWD\n", "entry": "2026-10-05 ! \"全聯\" \"採買\" ^ik-web-123\n  Expenses:Daily:Groceries                              280 TWD\n  Expenses:Food:Dinner                                  150 TWD\n  Liabilities:Card:Cathay                              -430 TWD\n", "ledger_errors": 0, "reload_error": null}
+```
+
+| 欄位 | 意思 |
+|---|---|
+| `updated` | 這次有沒有寫入。 |
+| `previous_id` | 找到的交易在這次請求之前的 `id`。 |
+| `id` | 寫入後再載入一次帳本取得的新 `id`。那次載入對不上這次寫入的內容時是 `null`，改用 `POST spending` 或 `SELECT DISTINCT id, entry` 重查。沒有寫入時等於 `previous_id`。 |
+| `key` | 交易的 `^ik-` key 中字母序最前的一個，沒有時是 `null`。 |
+| `previous`、`entry` | 原交易與新交易的文字，以 fava 的格式印出。`previous` 是 beancount 載入後的內容，所以包含 beancount 補上的金額，不包含註解。 |
+| `dry_run` | 只在請求帶 `dry_run: true` 時出現，值是 `true`。 |
+| `ledger_errors`、`reload_error` | 語意同 `POST approve`。沒有寫入時，`reload_error` 是 `null`，`ledger_errors` 是 fava 目前的錯誤數。 |
+
+新交易的文字與原交易相同時，回 200 `updated: false`，不寫入。以 `id` 找不到但以 `key` 找到時也一樣，所以同樣 body 的重送得到相同結果。`dry_run: true` 時回 200 `updated: false`，不寫入。
+
+### 處理順序
+
+```mermaid
+flowchart TD
+    Start["POST update"] --> Shape{"body 形狀與 id、key 有效？"}
+    Shape -->|否| R422["422"]
+    Shape -->|是| Lock{"10 秒內取得寫入鎖？"}
+    Lock -->|否| R503["503 busy"]
+    Lock -->|是| Load{"載入帳本"}
+    Load -->|讀不到或一直改變| R503b["503 ledger_unreadable 或 busy"]
+    Load -->|是| Fields{"交易欄位有效？"}
+    Fields -->|否| R422
+    Fields -->|是| Find["定位與檢查<br>（見下文「定位與檢查」）"]
+    Find -->|不通過| R4xx["404 或 409"]
+    Find -->|通過| Cost{"有 posting 帶 cost？"}
+    Cost -->|是| NotUpdatable["409 not_updatable"]
+    Cost -->|否| Same{"新文字與原文字相同？"}
+    Same -->|是| Unchanged["200 updated: false"]
+    Same -->|否，id 已過期| Stale["409 stale"]
+    Same -->|否| Dry{"dry_run？"}
+    Dry -->|是| Unchanged
+    Dry -->|否| Write["寫入（見「寫入」）"]
+    Write --> Updated["200 updated: true"]
+```
+
+## `POST /<bfile>/extension/AgentApi/delete`
+
+刪除一筆待核准（`!`）的交易，一般交易與買股交易都可以。MCP 沒有對應的 tool。
+
+| 欄位 | 必填 | 型別 | 規則 |
+|---|---|---|---|
+| `id` | 是 | string | 同 `POST update`。 |
+| `key` | 否 | string | 同 `POST update`。 |
+
+不接受其他欄位，也不支援 `dry_run`。
+
+刪除交易的行、它主體內的縮排註解，以及緊接在後面的至多一行空白行。前後的未縮排註解、其他空白行與下一筆指令都保留。
+
+請求與回應：
+
+```json
+{"id": "5b12f5e3d8b9dd097d17855e2f70c2d6"}
+```
+
+```json
+{"deleted": true, "id": "5b12f5e3d8b9dd097d17855e2f70c2d6", "key": null, "entry": "2026-08-11 ! \"停車\"\n  Expenses:Daily:Groceries                               40 TWD\n  Assets:TW:Cash                                        -40 TWD\n", "ledger_errors": 0, "reload_error": null}
+```
+
+`entry` 是被刪除交易的文字，格式同 `POST update` 的 `previous`。`ledger_errors` 與 `reload_error` 的語意同 `POST approve`。
+
+處理順序：body 檢查（422）→ 寫入鎖（503）→ 載入帳本（503）→ 定位與檢查（404 或 409）→ `id` 已過期時 409 `stale` → 寫入 → 200。
+
+刪除成功後以同一個 body 重送：
+
+| 情況 | 結果 |
+|---|---|
+| 帶 `key`，帳本已沒有 `^ik-<key>` | 404 `not_found` |
+| 帶 `key`，之後有人以同一個 key 記了另一筆 | 409 `stale`，因為 `id` 不同。不會刪到新的那筆。 |
+| 只帶 `id` | 409 `stale` |
+| 原交易沒有 key，且帳本有另一筆完全相同的 `!` 交易 | 第一次刪除就回 409 `ambiguous_entry`，不刪除。 |
+
+`id` 涵蓋檔名與行號，所以重送的判斷不需要記住已刪除的交易，重新啟動 fava 後結果相同。例外是有人在完全相同的檔案與行號，以逐欄位相同的內容重記同一個 key：這時 `id` 也相同，API 分辨不出來。所以已刪除交易的 key 不可再用。
+
+## `update` 與 `delete` 的定位與檢查
+
+兩個端點不使用 fava 記憶體中的帳本，而是像 `POST approve` 一樣，在寫入鎖內自己載入一次帳本與所有檔案的位元組。
+
+| 輸入 | 結果 |
+|---|---|
+| 帶 `key`，帳本有兩筆以上交易帶 `^ik-<key>` | 409 `ambiguous_key`。`id` 對得到也一樣。 |
+| `id` 對到交易 `E`，請求的 `key` 不在 `E` 的 link 中 | 409 `key_mismatch` |
+| `id` 對到交易 `E`，`E` 的某個 `^ik-` link 有兩筆以上交易帶著 | 409 `ambiguous_key` |
+| `id` 對到交易 `E` | `E` 是目標 |
+| `id` 對不到，沒有 `key` | 409 `stale` |
+| `id` 對不到，沒有交易帶 `^ik-<key>` | 404 `not_found` |
+| `id` 對不到，恰好一筆交易帶 `^ik-<key>` | 那筆是目標，但版本已過期。`update` 只在新文字與它相同時回 200 `updated: false`，否則 409 `stale`。`delete` 一律回 409 `stale`。 |
+
+找到目標後依序檢查：
+
+1. 目標的檔案或 key 在狀態檔的未完成清單中：409 `write_state_unknown`，見「寫入」。
+2. flag 是 `*`：409 `approved`。已核准的交易只有使用者能在 fava 網頁修改或刪除。
+3. flag 不是 `!`：409 `not_pending`。
+4. 目標不是它檔案中那個位置的原文：409 `not_editable`。API 以同一份位元組再載入一次，這次不跑任何 plugin，只做 beancount 本身的補金額與 booking。那個檔名與行號必須恰好有一筆交易，而且與目標相同。這樣省略金額的交易與買股交易照常通過，plugin 複製或改寫的交易則被擋下。
+5. 只有 `delete`：目標沒有 `^ik-` link，而帳本有兩筆以上除了檔名與行號外完全相同的 `!` 交易：409 `ambiguous_entry`。刪掉其中一筆，另一筆可能移到同一行，`id` 就和被刪的那筆相同，重送會再刪一筆。
+
+找到目標後的 409 回應都附上 `"id"` 與 `"entry"`（目標目前的 `id` 與文字），讓 agent 拿給使用者看。
+
+## `update` 與 `delete` 的寫入
+
+寫入時持有 API 的寫入鎖與 fava 自己的檔案鎖，依序：
+
+1. 再載入一次帳本，比對全部檔案的清單與位元組，以及目標仍在帳本中。有任何不同就回 409 `stale`，不寫入。載入之後的變更，例如另一個檔案加了同一個 key、主檔移除了 `include`、編輯器改了檔案，這次寫入都不會蓋掉。
+2. 確認目標首行的 flag 仍是 `!`。
+3. 把這次寫入記進狀態檔（見下文），寫入並 `fsync`。記錄失敗時回 500 `write_error`，帳本完全沒有改變。
+4. 以新內容覆寫目標檔案並 `fsync`，再讀回比對。
+5. 讀回符合時，從狀態檔移除這一筆記錄。清單空了就刪除狀態檔。
+
+狀態檔預設是主檔所在目錄的 `.agent-api-write-unknown.json`，環境變數 `AGENT_API_WRITE_STATE_FILE` 可以改路徑。內容是 `{"pending": [{"op", "key", "target_file", "id", "at"}, ...]}`，每次更新都先寫暫存檔、`fsync`，再以 `os.replace` 取代並 `fsync` 目錄。正常完成的請求不留下狀態檔。
+
+第 4、5 步失敗時（寫檔或讀回的 I/O 錯誤、讀回內容不符、清除狀態檔失敗），回 500 `write_error`，記錄留在狀態檔。process 在第 3 步之後中止時，記錄也留著。之後的 `transactions`、`trades`、`update`、`delete` 請求，只要碰到記錄中的檔案、key 或 `id`，都回 409 `write_state_unknown`。`message` 寫出狀態檔路徑，`pending` 列出相關記錄。狀態檔讀不到或格式不對時，這四個端點一律回 409 `write_state_unknown`。fava 重新載入與重新啟動都不會解除。只有擁有者在 fava 或編輯器檢查並修好那個檔案，再刪除狀態檔（或其中那一筆）才解除。API 沒有解除用的端點。
+
+狀態檔的更新在 `os.replace` 或刪檔成功、目錄 `fsync` 卻失敗時，API 把狀態檔改回更新前的清單（不再 `fsync` 目錄），再回 500 `write_error`。所以第 3 步失敗時狀態檔不留這一筆，第 5 步失敗時留著這一筆。改回也失敗時，`message` 依狀態檔實際內容說明：第 3 步若還留著這一筆，說明它仍會阻擋寫入；第 5 步若沒有留下這一筆，說明記錄沒有留下。記錄沒有留下時，這個 process 改以記憶體中的記錄，對同一個檔案、key 或 `id` 回 409 `write_state_unknown`，直到 fava 重新啟動。重新啟動後就沒有任何記錄阻擋寫入，擁有者必須先檢查並修好那個檔案。
+
+保證範圍同 `POST approve` 的「與其他寫入者的同步」：同一個 fava process 內的寫入彼此不會覆蓋，第 1 步之前外部編輯器存的內容都會保留。外部編輯器不使用鎖，若剛好在第 1 步比對之後、第 4 步寫入之前存檔，這兩次存檔可能有一次遺失。
+
+`update` 或 `delete` 寫入後、fava 重新載入完成前，同一個 process 的 `transactions` 不會把刪掉或取代的舊版本當成已存在的交易。
+
+## update 與 delete 的錯誤
+
+| 狀態 | `code` | 意思 |
+|---|---|---|
+| 422 | `transactions` 的各個 `code` | 欄位不符合規則，同 `POST transactions`。缺少 `id` 或 `id` 是空字串時，`field` 是 `id`，`code` 是 `missing`。`delete` 帶了 `id`、`key` 以外的欄位時是 `unknown_field`。 |
+| 404 | `not_found` | `id` 對不到，以 `key` 也找不到交易。 |
+| 409 | `stale` | 帳本上沒有 `id` 那個版本，或載入後檔案又被改過。重新讀取再問使用者。 |
+| 409 | `approved` | 目標已是 `*`。 |
+| 409 | `not_pending` | 目標的 flag 不是 `!` 也不是 `*`。 |
+| 409 | `not_editable` | 目標由 plugin 產生或改寫。 |
+| 409 | `not_updatable` | `update` 的目標是買股交易。先用 `delete` 刪除，再用 `trades` 重記。兩步不是原子操作，`trades` 失敗時刪除不會復原。 |
+| 409 | `key_mismatch` | `id` 對到的交易沒有 `^ik-<key>`。 |
+| 409 | `ambiguous_key` | 有兩筆以上交易帶同一個 `^ik-` link。 |
+| 409 | `ambiguous_entry` | 只有 `delete`：沒有 key，且帳本有完全相同的另一筆 `!` 交易。 |
+| 409 | `write_state_unknown` | 先前的寫入結果不明，見「寫入」。不要重送。 |
+| 500 | `write_error` | 這次寫入失敗。`message` 說明帳本有沒有可能已改變，以及狀態檔的路徑。不要重送。 |
+| 503 | `busy`、`ledger_unreadable` | 沒有寫入。語意同 `POST approve`。 |
+
+## `POST /<bfile>/extension/AgentApi/accounts`
+
+列出今天（台北時間）仍開著的帳戶，不必讀整份 `/api/ledger_data`。唯讀。body 必須是 `{}`。
+
+請求：`{}`。回應（節錄）：
+
+```json
+{"accounts": [
+  {"account": "Assets:TW:Cash", "name_zh": "錢包", "open_date": "2026-01-01", "currencies": ["TWD"]},
+  {"account": "Assets:US:Bank", "name_zh": null, "open_date": "2026-01-01", "currencies": ["USD"]},
+  {"account": "Expenses:Food:Dinner", "name_zh": "食物/晚餐", "open_date": "2026-01-01", "currencies": ["TWD", "USD"]}
+], "ledger_errors": 0}
+```
+
+- 資料取自 fava 在每個請求前重新載入的帳本，同 `POST spending`。
+- 列出所有有 `open` 指令、且今天還沒關閉的帳戶：沒有 `close`，或 `close` 的日期是今天或之後。沒有交易的帳戶與開戶日在未來的帳戶也列出。
+- 同一個帳戶有多個 `open` 時取第一個。`name_zh` 取 `name-zh` metadata，不是非空字串時為 `null`。
+- `currencies` 是 `open` 指令本身列出的幣別，排序後列出；沒有列時是 `[]`。
+- 依 `account` 字母序排序。
+
+| 422 的 `code` | `field` | 原因 |
+|---|---|---|
+| `invalid_body` | 空字串 | body 不是 JSON 物件。 |
+| `unknown_field` | 該欄位 | body 有任何欄位。 |
+
 ## MCP 端點 `/<bfile>/extension/AgentApi/mcp`
 
 ### 協定
@@ -505,7 +705,7 @@ flowchart TD
 | tool | 參數 | 結果 |
 |---|---|---|
 | `list_accounts` | 無 | 與 `GET /<bfile>/api/ledger_data` 的 body 相同。 |
-| `query` | `query_string`（BQL，必填） | 與 `GET /<bfile>/api/query` 的 body 相同，但沒有 fava 的篩選條件。 |
+| `query` | `query_string`（BQL，必填） | 與 `GET /<bfile>/api/query` 的 body 相同，但沒有 fava 的篩選條件。只接受 `SELECT`、`BALANCES`、`JOURNAL`、`PRINT`，規則與 guard 相同，對所有呼叫者生效。其他敘述的結果是 `isError: true`，`structuredContent` 是 `{"error": "Only SELECT, BALANCES, JOURNAL, and PRINT queries are allowed."}`。 |
 | `add_transaction` | 與 `POST transactions` 的欄位相同，包含 `payee`、`tags`、`meta`、`targets`。`inputSchema` 的 `required` 只有 `source` 與 `key`，`target` 加 `amount` 與 `targets` 擇一寫在說明中。 | 與 `POST transactions` 的 body 相同。 |
 | `add_trade` | 與 `POST trades` 的欄位相同。`inputSchema` 的 `required` 是 `source`、`holdings`、`commodity`、`units`、`price`、`key`，`total` 與 `fee` 擇一、`date` 與 `time` 擇一寫在說明中。 | 與 `POST trades` 的 body 相同。 |
 
