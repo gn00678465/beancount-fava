@@ -7,7 +7,7 @@
 # Access JWT, and the port stays on loopback because the token travels in cleartext.
 services:
   fava:
-    image: gn00678465/beancount-fava:1.30.16-beancount3.2.3@sha256:93893867d166f0c7327bfd9e20a81c5296c1ca7ca9ca4a9faee570af08afb3a2
+    image: gn00678465/beancount-fava:1.30.16-beancount3.2.3@sha256:dc5b0f3a31cfa262584bbd4d37ae344b7a8e25fad47ab10d8e196b7710422aee
     # The image runs as uid 1000. That uid must write the ledger files, or fava cannot save
     # edits, and read agent-token. On Unraid, where appdata belongs to 99:100 (nobody:users),
     # uncomment the next line and give uid 99 that access.
